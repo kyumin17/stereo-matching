@@ -1,6 +1,6 @@
 """Levenberg-Marquardt optimizer for ``PiecewiseAffineWarp``.
 
-The total loss (photometric + smoothness + fold + src anchor + epipolar) is written as a
+The total loss (photometric + smoothness (1st/2nd order) + fold + src anchor + epipolar + vertical) is written as a
 weighted least-squares problem  1/2 * ||r(theta)||^2  around the current estimate (IRLS: the
 robust photometric / Huber weights are frozen for one iteration). Because the residual weights
 are chosen so that  J^T r == grad(loss), a Gauss-Newton step on r is a descent step on the
@@ -21,7 +21,7 @@ import torch
 from torch.func import jvp, vmap
 
 from epipolar import sampson_distance
-from piecewise_affine import _barycentric, rasterize_triangles, triangle_flipped
+from piecewise_affine import _barycentric, displacement_gradient, rasterize_triangles, triangle_flipped
 
 
 def bilinear_sample(img: torch.Tensor, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -147,13 +147,25 @@ def build_residual_fn(model, pack: ParamPacking, theta0: torch.Tensor, left: tor
             d0 = sampson_distance(Fm, src0[I], dst0[I])
             w_h = torch.where(d0 <= args.epi_delta, torch.ones_like(d0), args.epi_delta / d0)  # Huber IRLS
             sq_epi = (args.w_epi / int(I.sum()) * w_h).sqrt()
+        sq_ew = model.edge_w.sqrt()[:, None]
+        use_s2 = args.w_smooth2 > 0 and model.tri_adj.shape[0] > 0
+        if use_s2:
+            sq_s2 = (2 * args.w_smooth2 / model.tri_adj.shape[0]) ** 0.5 * model.adj_w.sqrt()[:, None]
+        use_vert = args.w_vert > 0 and bool(model.interior.any())
+        if use_vert:
+            Iv = model.interior
+            sq_vert = (2 * args.w_vert / int(Iv.sum())) ** 0.5
 
     def residuals(theta):
         src, dst = pack.unpack(model, theta)
         parts = [(photo_raw(src, dst) * sq_photo).flatten()]
         disp = dst - src
         dd = (disp[model.edges[:, 0]] - disp[model.edges[:, 1]]) / model.edge_len[:, None]
-        parts.append(dd.flatten() * sq_smooth)
+        parts.append((dd * sq_ew).flatten() * sq_smooth)
+        if use_s2:
+            G = displacement_gradient(src, dst, model.tris)
+            dG = (G[model.tri_adj[:, 0]] - G[model.tri_adj[:, 1]]).reshape(-1, 4)
+            parts.append((dG * sq_s2).flatten())
         if not model.allow_flip:
             parts.append(torch.relu(0.1 - _tri_ratio(model, dst)) * sq_fold)
         if model.learn_src:
@@ -162,6 +174,9 @@ def build_residual_fn(model, pack: ParamPacking, theta0: torch.Tensor, left: tor
                 parts.append((src - model.src_init).flatten() * sq_anchor)
         if use_epi:
             parts.append(sampson_distance(Fm, src[I], dst[I]).to(theta.dtype) * sq_epi.to(theta.dtype))
+        if use_vert:
+            d = (dst - src)[Iv]
+            parts.append(d[:, 1] / torch.sqrt(d.pow(2).sum(-1) + args.vert_eps ** 2) * sq_vert)
         return torch.cat(parts)
 
     return residuals

@@ -75,7 +75,8 @@ def save_rgb(rgb: np.ndarray, path: str) -> None:
     Image.fromarray(rgb).save(path)
 
 
-def evaluate(result: dict, scene: dict, thresholds, out_dir: str | None = None) -> dict:
+def evaluate(result: dict, scene: dict, thresholds, out_dir: str | None = None, save_err: bool = True) -> dict:
+    """Metrics of one scene; with ``out_dir`` also saves disp_gt / disp_pred (and disp_err if ``save_err``) images."""
     gt0 = scene["disp0"].double()
     H, W = gt0.shape
     src, dst, tris = result["src"].double(), result["dst"].double(), result["tris"]
@@ -125,6 +126,7 @@ def evaluate(result: dict, scene: dict, thresholds, out_dir: str | None = None) 
         lo, hi = ok_gt.min().item(), ok_gt.max().item()
         save_rgb(colorize(gt0, lo, hi), os.path.join(out_dir, "disp_gt.png"))
         save_rgb(colorize(d0, lo, hi), os.path.join(out_dir, "disp_pred.png"))
+    if out_dir is not None and save_err:
         e = err0.abs().clone()
         e[~m_all] = float("nan")
         rgb = colorize(e, 0.0, max(thresholds), "magma")
@@ -141,6 +143,32 @@ def run_train(scene: dict, out_dir: str, max_side, train_args: list[str]) -> Non
     cmd += train_args
     print("$", " ".join(cmd))
     subprocess.run(cmd, check=True)
+
+
+def metrics_text(r: dict, result: dict) -> str:
+    """Human-readable metrics of one scene (metrics.txt)."""
+    keys = ["n", "epe", "rmse", "median"] + [k for k in r["left_nocc"] if k.startswith("bad")]
+    lines = [f"scene      {r['scene']}", f"size       {r['size'][0]}x{r['size'][1]}  (scale {r['scale']:.3f})",
+             f"coverage   {r['coverage'] * 100:.1f}%"]
+    if result.get("train_time") is not None:
+        lines.append(f"train time {result['train_time']:.1f} s")
+    a = result.get("args", {})
+    if a:
+        lines.append("train args " + " ".join(f"{k}={v}" for k, v in a.items()
+                                               if k not in ("left", "right", "out")))
+    lines += ["", "errors in px; bad-t = % of pixels with error > t", "",
+              f"{'':16s}" + "".join(f"{k:>10s}" for k in keys)]
+    for name, label in [("left_nocc", "disp nocc"), ("left_all", "disp all"), ("vertical_nocc", "|dy| nocc"),
+                        ("control_points", "control pts"), ("right_all", "disp right")]:
+        st = r.get(name)
+        if not st or not st.get("n"):
+            continue
+        lines.append(f"{label:16s}" + "".join(f"{st[k]:10d}" if k == "n" else f"{st[k]:10.3f}" for k in keys))
+    e = result.get("epipolar_error")
+    if e is not None and len(e):
+        lines.append(f"\nepipolar error of control points: median {e.median().item():.3f}px  "
+                     f"mean {e.mean().item():.3f}px")
+    return "\n".join(lines) + "\n"
 
 
 def fmt(s: dict, key: str = "epe") -> str:
@@ -162,6 +190,8 @@ def main():
     p.add_argument("--max-side", type=int, default=None,
                    help="resize (must match train.py; taken from result.pt when evaluating existing results)")
     p.add_argument("--train", action="store_true", help="run train.py first (arguments after -- are passed on)")
+    p.add_argument("--save-full", action="store_true",
+                   help="also save disp_err.png and metrics.json, and pass --save-full to train.py")
     p.add_argument("--thresholds", type=float, nargs="+", default=[0.5, 1.0, 2.0, 4.0], help="bad-t thresholds (px)")
     args = p.parse_args(argv)
 
@@ -175,7 +205,8 @@ def main():
         rpath = os.path.join(out_dir, "result.pt")
         max_side = args.max_side
         if args.train:
-            run_train(load_scene(sdir, max_side, args.right), out_dir, max_side, train_args)
+            extra = ["--save-full"] if args.save_full and "--save-full" not in train_args else []
+            run_train(load_scene(sdir, max_side, args.right), out_dir, max_side, train_args + extra)
         if not os.path.exists(rpath):
             print(f"[skip] {name}: no {rpath} (use --train)")
             continue
@@ -183,27 +214,40 @@ def main():
         if max_side is None:
             max_side = result.get("args", {}).get("max_side")
         scene = load_scene(sdir, max_side, args.right)
-        res = evaluate(result, scene, args.thresholds, out_dir)
-        with open(os.path.join(out_dir, "metrics.json"), "w") as f:
-            json.dump(res, f, indent=2)
+        res = evaluate(result, scene, args.thresholds, out_dir, save_err=args.save_full)
+        with open(os.path.join(out_dir, "metrics.txt"), "w") as f:
+            f.write(metrics_text(res, result))
+        if args.save_full:
+            with open(os.path.join(out_dir, "metrics.json"), "w") as f:
+                json.dump(res, f, indent=2)
         all_res.append(res)
 
     if not all_res:
         return
+    lines = []
+
+    def out(line=""):
+        print(line)
+        lines.append(line.lstrip("\n"))
+
     bad = f"bad{args.thresholds[min(2, len(args.thresholds) - 1)]:g}"
-    print(f"\n{'scene':16s} {'size':>9s}  {'EPE nocc':>8s} {bad + ' nocc':>11s} {'EPE all':>8s} "
+    out(f"\n{'scene':16s} {'size':>9s}  {'EPE nocc':>8s} {bad + ' nocc':>11s} {'EPE all':>8s} "
           f"{'|dy| nocc':>9s} {'EPE ctrl':>8s} {'EPE R':>6s}  coverage")
     for r in all_res:
-        print(f"{r['scene']:16s} {r['size'][0]:4d}x{r['size'][1]:<4d}  {fmt(r['left_nocc']):>8s} "
+        out(f"{r['scene']:16s} {r['size'][0]:4d}x{r['size'][1]:<4d}  {fmt(r['left_nocc']):>8s} "
               f"{fmt(r['left_nocc'], bad):>10s}% {fmt(r['left_all']):>8s} {fmt(r['vertical_nocc']):>9s} "
               f"{fmt(r['control_points']):>8s} {fmt(r.get('right_all', {})):>6s}  {r['coverage'] * 100:5.1f}%")
     if len(all_res) > 1:
         mean = lambda k, s="epe": np.mean([r[k][s] for r in all_res if r[k].get("n")])  # noqa: E731
-        print(f"{'mean':16s} {'':9s}  {mean('left_nocc'):8.2f} {mean('left_nocc', bad):10.2f}% "
+        out(f"{'mean':16s} {'':9s}  {mean('left_nocc'):8.2f} {mean('left_nocc', bad):10.2f}% "
               f"{mean('left_all'):8.2f} {mean('vertical_nocc'):9.2f} {mean('control_points'):8.2f}")
-        with open(os.path.join(args.out, "summary.json"), "w") as f:
-            json.dump(all_res, f, indent=2)
-    print("(errors in pixels at the evaluated resolution; per-scene metrics.json, disp_gt/pred/err.png in <out>/<scene>/)")
+        if args.save_full:
+            with open(os.path.join(args.out, "summary.json"), "w") as f:
+                json.dump(all_res, f, indent=2)
+    out("(errors in pixels at the evaluated resolution; per-scene metrics.txt in <out>/<scene>/)")
+    if len(all_res) > 1:
+        with open(os.path.join(args.out, "summary.txt"), "w") as f:
+            f.write("\n".join(lines) + "\n")
 
 
 if __name__ == "__main__":

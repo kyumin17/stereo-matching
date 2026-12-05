@@ -184,6 +184,66 @@ def mesh_edges(tris: torch.Tensor) -> torch.Tensor:
     return torch.unique(e, dim=0)
 
 
+def triangle_adjacency(tris: torch.Tensor) -> torch.Tensor:
+    """(P, 2) pairs of triangles sharing an edge."""
+    T = tris.shape[0]
+    e = torch.cat([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]], 0)
+    e = torch.sort(e, dim=1).values
+    t = torch.arange(T, device=tris.device).repeat(3)
+    key = e[:, 0] * (int(tris.max()) + 1) + e[:, 1]
+    order = torch.argsort(key)
+    key, t = key[order], t[order]
+    same = key[1:] == key[:-1]  # an interior edge appears exactly twice
+    return torch.stack([t[:-1][same], t[1:][same]], 1)
+
+
+def graph_laplacian(edges: torch.Tensor, n: int) -> torch.Tensor:
+    """(n, n) unweighted graph Laplacian L = D - A of the mesh edges."""
+    L = torch.zeros(n, n, device=edges.device)
+    i, j = edges[:, 0], edges[:, 1]
+    L.index_put_((i, j), torch.full_like(i, -1, dtype=L.dtype), accumulate=True)
+    L.index_put_((j, i), torch.full_like(i, -1, dtype=L.dtype), accumulate=True)
+    L.diagonal().copy_(-L.sum(1))
+    return L
+
+
+def displacement_gradient(src: torch.Tensor, dst: torch.Tensor, tris: torch.Tensor) -> torch.Tensor:
+    """(T, 2, 2) per-triangle Jacobian G = d(dst - src)/d(src) of the piecewise affine displacement.
+
+    For a rectified pair a 3D plane gives an affine disparity d = a x + b y + c, i.e. a constant G,
+    so G only changes where the surface bends or breaks.
+    """
+    u = dst - src
+    p, q = src[tris], u[tris]  # (T, 3, 2)
+    e1, e2 = p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]
+    f1, f2 = q[:, 1] - q[:, 0], q[:, 2] - q[:, 0]
+    det = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
+    det = torch.where(det >= 0, det.clamp(min=1.0), det.clamp(max=-1.0))  # >= 0.5 px^2 area, no blow-up
+    # inverse of Ds = [e1 e2] (columns)
+    inv = torch.stack([torch.stack([e2[:, 1], -e2[:, 0]], -1),
+                       torch.stack([-e1[:, 1], e1[:, 0]], -1)], 1) / det[:, None, None]
+    Du = torch.stack([f1, f2], -1)  # (T, 2, 2) columns f1, f2
+    return Du @ inv
+
+
+@torch.no_grad()
+def segment_colour_jump(img: torch.Tensor, p: torch.Tensor, q: torch.Tensor, samples: int = 9,
+                        trim: float = 0.2) -> torch.Tensor:
+    """Largest colour jump between consecutive samples along each segment p -> q (S,).
+
+    Large when the segment crosses an image edge (a likely depth discontinuity). The ends (``trim`` of
+    the length on each side) are skipped: feature points sit on corners, so the endpoints always
+    touch strong edges. img: (1, C, H, W) in [0, 1].
+    """
+    _, C, H, W = img.shape
+    t = torch.linspace(trim, 1 - trim, samples, device=p.device)
+    pts = p[:, None] + t[None, :, None] * (q - p)[:, None]  # (S, K, 2)
+    g = torch.stack([pts[..., 0] / (W - 1) * 2 - 1, pts[..., 1] / (H - 1) * 2 - 1], -1)
+    col = F.grid_sample(img, g[None].to(img.dtype), mode="bilinear", padding_mode="border",
+                        align_corners=True)[0]  # (C, S, K)
+    return (col[:, :, 1:] - col[:, :, :-1]).abs().mean(0).amax(-1)
+
+
 class PiecewiseAffineWarp(nn.Module):
     """Learnable control-point mesh. ``dst = src + offset * constraint_mask``.
 
@@ -236,6 +296,10 @@ class PiecewiseAffineWarp(nn.Module):
         self.register_buffer("src_init", src)  # (N, 2) initial control points on the Left image
         self.register_buffer("tris", tris.long())
         self.register_buffer("edges", mesh_edges(self.tris))
+        self.register_buffer("tri_adj", triangle_adjacency(self.tris))
+        # edge-aware weights of the smoothness terms (1 = full smoothing), see set_edge_weights
+        self.register_buffer("edge_w", torch.ones(self.edges.shape[0]))
+        self.register_buffer("adj_w", torch.ones(self.tri_adj.shape[0]))
 
         mask = torch.ones(N, 2)
         on_left = src[:, 0] <= 0.5
@@ -425,6 +489,23 @@ class PiecewiseAffineWarp(nn.Module):
         return warped, mask
 
     # ---------------- regularizers ----------------
+    @torch.no_grad()
+    def set_edge_weights(self, img: torch.Tensor, k: float, w_min: float = 0.1) -> None:
+        """Edge-aware smoothing: down-weight mesh edges / triangle pairs whose connecting segment crosses
+        an image edge of ``img`` (the Left image), measured on the initial src mesh.
+
+        weight = max(w_min, exp(-jump / (k * median jump))): relative to this image's typical jump, so
+        k means the same on every scene (k = 1: a median edge gets exp(-1) = 0.37). ``w_min`` keeps some
+        smoothing everywhere; without it weak-texture scenes collapse.
+        """
+        src = self.src_init
+        je = segment_colour_jump(img, src[self.edges[:, 0]], src[self.edges[:, 1]])
+        c = src[self.tris].mean(1)  # triangle centroids
+        ja = segment_colour_jump(img, c[self.tri_adj[:, 0]], c[self.tri_adj[:, 1]])
+        s = k * je.median().clamp(min=1e-3)
+        self.edge_w = torch.exp(-je / s).clamp(min=w_min)
+        self.adj_w = torch.exp(-ja / s).clamp(min=w_min)
+
     def smoothness_loss(self) -> torch.Tensor:
         """Mean squared gradient of the displacement field along mesh edges.
 
@@ -434,7 +515,17 @@ class PiecewiseAffineWarp(nn.Module):
         """
         disp = self.dst - self.src
         dd = disp[self.edges[:, 0]] - disp[self.edges[:, 1]]
-        return (dd.pow(2).sum(-1) / self.edge_len.pow(2)).mean()
+        return (self.edge_w * dd.pow(2).sum(-1) / self.edge_len.pow(2)).mean()
+
+    def smoothness2_loss(self) -> torch.Tensor:
+        """Second-order smoothness: mean squared difference of the displacement Jacobian between
+        triangles sharing an edge (Frobenius). Zero for any planar (affine) displacement field, so slanted
+        planes are not penalized, only bends. Dimensionless."""
+        if self.tri_adj.shape[0] == 0:
+            return self.offset.new_zeros(())
+        G = displacement_gradient(self.src, self.dst, self.tris)
+        dG = G[self.tri_adj[:, 0]] - G[self.tri_adj[:, 1]]
+        return (self.adj_w * dG.pow(2).sum((-1, -2))).mean()
 
     def _tri_ratio(self, pts: torch.Tensor) -> torch.Tensor:
         """Signed area of each triangle of ``pts`` relative to the initial source triangle."""
@@ -454,6 +545,23 @@ class PiecewiseAffineWarp(nn.Module):
         if self.learn_src:
             loss = loss + F.relu(min_ratio - self._tri_ratio(self.src)).pow(2).mean()
         return loss
+
+    def vertical_sin(self, eps: float = 1.0) -> torch.Tensor:
+        """(N_interior,) normalized dot of each interior displacement d = dst - src with the y axis.
+
+        <d, (0, 1)> / |d| = dy / |d| = sin of the angle between d and the horizontal: 0 when the
+        correspondence lies on the same row (parallel / rectified cameras), +-1 when purely vertical.
+        |d| is smoothed as sqrt(|d|^2 + eps^2) (eps in px) so near-zero displacements stay stable
+        (there the term behaves like (dy / eps)^2). Border points are excluded: their x is fixed.
+        """
+        d = (self.dst - self.src)[self.interior]
+        return d[:, 1] / torch.sqrt(d.pow(2).sum(-1) + eps * eps)
+
+    def vertical_loss(self, eps: float = 1.0) -> torch.Tensor:
+        """Mean squared ``vertical_sin``: penalizes correspondences that are not horizontal."""
+        if not bool(self.interior.any()):
+            return self.offset.new_zeros(())
+        return self.vertical_sin(eps).pow(2).mean()
 
     def src_anchor_loss(self) -> torch.Tensor:
         """Mean squared drift of src points from their initial positions, relative to the local edge length."""

@@ -198,3 +198,59 @@ def build_feature_mesh(
         print(msg)
 
     return torch.from_numpy(pts), torch.from_numpy(tris), init_dst, info
+
+
+# ---------------- SGBM initialization ----------------
+def sgbm_disparity(left: torch.Tensor, right: torch.Tensor, num_disp: int | None = None) -> np.ndarray:
+    """Dense Left-view disparity (H, W) from OpenCV SGBM (3-way), holes filled.
+
+    Left (x, y) <-> Right (x - d, y). Invalid pixels (occlusions, no texture, failed uniqueness) are
+    filled per row with the smaller of the nearest valid values to the left and right: holes are
+    mostly occlusions, which belong to the background (smaller disparity).
+    """
+    import cv2
+
+    _, _, H, W = left.shape
+    to_u8 = lambda t: (t[0].detach().clamp(0, 1).permute(1, 2, 0).cpu().numpy() * 255).round().astype(np.uint8)  # noqa: E731
+    nd = num_disp or int(math.ceil(W / 4 / 16) * 16)
+    nd = int(math.ceil(nd / 16) * 16)
+    bs = 5
+    sgbm = cv2.StereoSGBM_create(minDisparity=0, numDisparities=nd, blockSize=bs, P1=8 * 3 * bs * bs,
+                                 P2=32 * 3 * bs * bs, disp12MaxDiff=1, uniquenessRatio=10, speckleWindowSize=100,
+                                 speckleRange=2, preFilterCap=63, mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY)
+    d = sgbm.compute(to_u8(left), to_u8(right)).astype(np.float32) / 16.0
+    valid = d >= 0
+    d[~valid] = np.nan
+    out = d.copy()
+    xs = np.arange(W)
+    for y in range(H):
+        ok = valid[y]
+        if not ok.any():
+            continue
+        idx = np.nonzero(ok)[0]
+        # nearest valid to the left / right of every pixel
+        li = np.searchsorted(idx, xs, side="right") - 1
+        ri = np.searchsorted(idx, xs, side="left")
+        lv = np.where(li >= 0, d[y, idx[li.clip(0)]], np.inf)
+        rv = np.where(ri < len(idx), d[y, idx[ri.clip(max=len(idx) - 1)]], np.inf)
+        out[y, ~ok] = np.minimum(lv, rv)[~ok]
+    rows_bad = ~np.isfinite(out)
+    if rows_bad.any():  # rows with no valid pixel at all
+        out[rows_bad] = np.nanmedian(d) if valid.any() else 0.0
+    return out, valid
+
+
+def init_dst_from_disparity(src: torch.Tensor, disp: np.ndarray, valid: np.ndarray, radius: int = 4) -> torch.Tensor:
+    """dst = (x - d, y) per control point, d = median of the valid disparities in a (2r+1)^2 window
+    (the filled map if the window has none)."""
+    H, W = disp.shape
+    pts = src.detach().reshape(-1, 2).cpu().numpy()
+    out = np.empty(len(pts), np.float32)
+    for i, (x, y) in enumerate(pts):
+        xi, yi = int(round(min(max(x, 0), W - 1))), int(round(min(max(y, 0), H - 1)))
+        ys, xs = slice(max(yi - radius, 0), yi + radius + 1), slice(max(xi - radius, 0), xi + radius + 1)
+        win, ok = disp[ys, xs], valid[ys, xs]
+        out[i] = np.median(win[ok]) if ok.any() else np.median(win)
+    dst = src.detach().reshape(-1, 2).clone().float().cpu()
+    dst[:, 0] -= torch.from_numpy(out)
+    return dst

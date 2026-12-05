@@ -12,12 +12,13 @@ import os
 
 import time
 
+import numpy as np
 import torch
 
 from epipolar import estimate_fundamental, save_epipolar_plot
-from features import build_feature_mesh
+from features import build_feature_mesh, init_dst_from_disparity, sgbm_disparity
 from lm import LevenbergMarquardt, ParamPacking
-from piecewise_affine import PiecewiseAffineWarp, triangle_flipped, warp_by_mesh
+from piecewise_affine import PiecewiseAffineWarp, graph_laplacian, triangle_flipped, warp_by_mesh
 from utils import (
     gaussian_blur,
     load_image,
@@ -43,6 +44,37 @@ def photometric_loss(a: torch.Tensor, b: torch.Tensor, mask: torch.Tensor, kind:
     return (err * mask).sum() / mask.sum().clamp(min=1.0)
 
 
+class SobolevPreconditioner:
+    """Spread each gradient step over neighbouring control points: g <- (I + lam * L)^-1 g.
+
+    L is the graph Laplacian of the mesh. The loss (and so its minima) is unchanged, only the update
+    direction: a point pulled by the data drags its neighbours along, with a reach of roughly sqrt(lam)
+    mesh hops. lam = 0 is the plain gradient.
+    """
+
+    def __init__(self, model, lam0: float, decay: str, sigma_start: float):
+        self.L = graph_laplacian(model.edges, model.src_init.shape[0])
+        self.lam0, self.decay, self.sigma_start = lam0, decay, sigma_start
+        self.P, self.lam = None, None
+
+    def set_epoch(self, sigma: float) -> float:
+        lam = self.lam0
+        if self.decay == "sigma" and self.sigma_start > 0:
+            lam = self.lam0 * sigma / self.sigma_start
+        self.lam = lam
+        n = self.L.shape[0]
+        self.P = torch.linalg.inv(torch.eye(n, device=self.L.device) + lam * self.L) if lam > 0 else None
+        return lam
+
+    @torch.no_grad()
+    def apply_(self, model) -> None:
+        if self.P is None:
+            return
+        for prm, m in ((model.offset, model.mask), (model.src_offset, model.src_mask)):
+            if prm.grad is not None:
+                prm.grad.copy_((self.P @ prm.grad) * m)
+
+
 def total_loss(model, left_b, right_b, args):
     """The training objective. Returns (loss tensor, dict of the individual terms)."""
     warped, mask = model(left_b)
@@ -52,9 +84,12 @@ def total_loss(model, left_b, right_b, args):
         fold=model.fold_loss(),
         src_anchor=model.src_anchor_loss(),
         epi=model.epipolar_loss(args.epi_delta),
+        vert=model.vertical_loss(args.vert_eps),
+        smooth2=model.smoothness2_loss() if args.w_smooth2 > 0 else model.offset.new_zeros(()),
     )
     loss = (parts["photo"] + args.w_smooth * parts["smooth"] + args.w_fold * parts["fold"]
-            + args.w_src_anchor * parts["src_anchor"] + args.w_epi * parts["epi"])
+            + args.w_src_anchor * parts["src_anchor"] + args.w_epi * parts["epi"] + args.w_vert * parts["vert"]
+            + args.w_smooth2 * parts["smooth2"])
     return loss, parts
 
 
@@ -109,8 +144,16 @@ def parse_args():
     p.add_argument("--out", default="results")
     p.add_argument("--max-side", type=int, default=None, help="resize images so the longer side <= this")
     # mesh
-    p.add_argument("--init", choices=["features", "grid"], default="features",
-                   help="control points from Left-image feature points (Delaunay mesh) or a uniform grid")
+    p.add_argument("--init", choices=["features", "grid", "slic"], default="features",
+                   help="control points from Left-image feature points (Delaunay mesh), a uniform grid, or a "
+                        "mesh whose edges follow SLIC superpixel boundaries (no triangle crosses a superpixel)")
+    p.add_argument("--n-segments", type=int, default=300, help="[slic] number of superpixels")
+    p.add_argument("--slic-compactness", type=float, default=10.0,
+                   help="[slic] SLIC compactness (higher = rounder superpixels, lower = follow colour more)")
+    p.add_argument("--slic-simplify", type=float, default=3.0,
+                   help="[slic] Douglas-Peucker tolerance for the superpixel boundaries (px)")
+    p.add_argument("--slic-max-edge", type=float, default=None,
+                   help="[slic] split boundary segments longer than this (px; default 1.25 * superpixel size)")
     p.add_argument("--rows", type=int, default=16, help="[grid] number of control points vertically")
     p.add_argument("--cols", type=int, default=16, help="[grid] number of control points horizontally")
     p.add_argument("--num-features", type=int, default=300, help="[features] max number of feature points")
@@ -127,6 +170,11 @@ def parse_args():
     p.add_argument("--fb-thresh", type=float, default=1.0, help="[features] LK forward-backward error threshold (px)")
     p.add_argument("--outlier-thresh", type=float, default=0.0,
                    help="[features] reject tracks deviating from neighbour median by more than this (px); 0 = off")
+    p.add_argument("--init-disp", choices=["lk", "sgbm"], default="lk",
+                   help="initial dst positions: lk = LK tracks of the features (grid: identity); "
+                        "sgbm = OpenCV SGBM disparity sampled at every control point (dst = (x - d, y))")
+    p.add_argument("--sgbm-ndisp", type=int, default=None,
+                   help="[sgbm] disparity search range in px (default: width / 4, rounded up to 16)")
     p.add_argument("--boundary", choices=["slide", "fixed", "free"], default="slide")
     p.add_argument("--horizontal-only", action="store_true", help="optimize x only (rectified stereo)")
     p.add_argument("--allow-flip", action=argparse.BooleanOptionalAction, default=True,
@@ -143,6 +191,12 @@ def parse_args():
     p.add_argument("--learn-F", action="store_true", help="optimize F jointly (initialized by RANSAC)")
     p.add_argument("--lr-F", type=float, default=1e-3, help="Adam lr for F (normalized coords)")
     p.add_argument("--epi-ransac-thresh", type=float, default=1.0, help="RANSAC threshold for estimating F (px)")
+    # parallel-camera prior: correspondences should be horizontal
+    p.add_argument("--w-vert", type=float, default=0.0,
+                   help="weight of the parallel-camera penalty: mean over interior control points of "
+                        "(<dst - src, y_axis> / |dst - src|)^2 = sin^2 of the angle from horizontal (0 = off)")
+    p.add_argument("--vert-eps", type=float, default=1.0,
+                   help="smoothing of |dst - src| in the parallel-camera penalty (px); avoids 0/0 for tiny displacements")
     p.add_argument("--learn-src", action="store_true",
                    help="also learn the control-point positions on the Left image (dx, dy of each point is kept "
                         "while its position moves; border points slide along the border)")
@@ -165,6 +219,19 @@ def parse_args():
     p.add_argument("--lr", type=float, default=0.5, help="Adam lr (pixels)")
     p.add_argument("--loss", choices=["l1", "l2", "charbonnier"], default="charbonnier")
     p.add_argument("--w-smooth", type=float, default=0.1, help="weight of displacement smoothness (gradient)")
+    p.add_argument("--w-smooth2", type=float, default=0.0,
+                   help="weight of the second-order smoothness: squared difference of the displacement Jacobian "
+                        "between adjacent triangles (0 for planar / slanted surfaces; 0 = off)")
+    p.add_argument("--edge-aware", type=float, default=0.0,
+                   help="edge-aware smoothing: weight each smoothness edge by max(min, exp(-c / (k * median c))), "
+                        "c = largest colour jump along it in the Left image; this is k (e.g. 1). 0 = off (uniform)")
+    p.add_argument("--edge-aware-min", type=float, default=0.1,
+                   help="lower bound of the edge-aware weights (keeps some smoothing across every edge)")
+    p.add_argument("--sobolev", type=float, default=0.0,
+                   help="[adam] Sobolev gradient: precondition each step with (I + lambda L)^-1, L = mesh graph "
+                        "Laplacian, so neighbours move together (reach ~ sqrt(lambda) hops). 0 = off")
+    p.add_argument("--sobolev-decay", choices=["sigma", "none"], default="sigma",
+                   help="sigma: lambda shrinks with the blur sigma (coarse -> fine, 0 at the end); none: constant")
     p.add_argument("--w-fold", type=float, default=1.0, help="weight of triangle fold/flip penalty")
     # blur schedule
     p.add_argument("--sigma-start", type=float, default=8.0)
@@ -172,6 +239,9 @@ def parse_args():
     p.add_argument("--schedule", choices=["exp", "linear"], default="exp")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--save-every", type=int, default=0, help="save intermediate warped image every N epochs (0=off)")
+    p.add_argument("--save-full", action="store_true",
+                   help="also save the diagnostic outputs (warped/diff/mask images, midpoint views, epipolar plot, "
+                        "occlusion, src drift, loss curve, control_points.json, history.json)")
     p.add_argument("--save_all", "--save-all", dest="save_all", action="store_true",
                    help="save all images (warped, blurred inputs, diff, mask, mesh, flow) every epoch into <out>/epochs/epoch_XXX/")
     return p.parse_args()
@@ -196,6 +266,18 @@ def main():
             H, W, args.rows, args.cols, boundary=args.boundary, horizontal_only=args.horizontal_only,
             learn_src=args.learn_src, allow_flip=args.allow_flip, depth_order=args.depth_order,
         )
+    elif args.init == "slic":
+        from slic_mesh import build_slic_mesh, lk_init_dst
+
+        src_pts, tris, _, mesh_info = build_slic_mesh(left, args.n_segments, args.slic_compactness,
+                                                      args.slic_simplify, args.slic_max_edge)
+        init_dst = None
+        if not args.no_track and args.init_disp == "lk":
+            init_dst = lk_init_dst(left, right, src_pts, tris, args.fb_thresh)
+        model = PiecewiseAffineWarp(
+            H, W, src_pts, tris, boundary=args.boundary, horizontal_only=args.horizontal_only, init_dst=init_dst,
+            learn_src=args.learn_src, allow_flip=args.allow_flip, depth_order=args.depth_order,
+        )
     else:
         src_pts, tris, init_dst, mesh_info = build_feature_mesh(
             left, right, num_features=args.num_features, min_distance=args.min_distance, quality=args.quality, feature_blur=args.feature_blur,
@@ -206,7 +288,21 @@ def main():
             H, W, src_pts, tris, boundary=args.boundary, horizontal_only=args.horizontal_only, init_dst=init_dst,
             learn_src=args.learn_src, allow_flip=args.allow_flip, depth_order=args.depth_order,
         )
+    if args.init_disp == "sgbm":
+        disp_sgbm, valid_sgbm = sgbm_disparity(left, right, args.sgbm_ndisp)
+        with torch.no_grad():
+            init = init_dst_from_disparity(model.src_init, disp_sgbm, valid_sgbm)
+            model.offset.copy_((init - model.src_init.cpu()) * model.mask.cpu())
+        print(f"init: SGBM disparity at control points (valid {valid_sgbm.mean() * 100:.0f}% of pixels, "
+              f"median d {float(np.median(disp_sgbm)):.1f}px)")
     model = model.to(dev)
+    if args.edge_aware > 0:
+        model.set_edge_weights(left, args.edge_aware, args.edge_aware_min)
+        print(f"edge-aware smoothing: edge weights mean {model.edge_w.mean().item():.2f}, "
+              f"<0.5 for {(model.edge_w < 0.5).float().mean().item() * 100:.0f}% of edges")
+    sob = SobolevPreconditioner(model, args.sobolev, args.sobolev_decay, args.sigma_start) if args.sobolev > 0 else None
+    if sob is not None and args.optimizer == "lm":
+        print("note: --sobolev only affects --optimizer adam (LM already uses J^T J)")
     F_info = {}
     try:
         F0, F_info = estimate_fundamental(left, right, ransac_thresh=args.epi_ransac_thresh)
@@ -224,7 +320,8 @@ def main():
     save_mesh_overlay(left, model.src, model.tris, os.path.join(args.out, "mesh_left.png"))
     with torch.no_grad():
         w0, m0 = model(left)
-    save_mesh_overlay(w0, model.dst, model.tris, os.path.join(args.out, "mesh_right_init.png"))
+    if args.save_full:
+        save_mesh_overlay(w0, model.dst, model.tris, os.path.join(args.out, "mesh_right_init.png"))
     with torch.no_grad():
         print(f"initial photo(sharp)={photometric_loss(w0, right, m0, args.loss).item():.5f}  "
               f"coverage={m0.mean().item():.3f}")
@@ -244,6 +341,7 @@ def main():
     t_start = time.perf_counter()
     for epoch in range(args.epochs):
         sigma = sigma_schedule(epoch, args.epochs, args.sigma_start, args.sigma_end, args.schedule)
+        sob_lam = sob.set_epoch(sigma) if sob is not None else None
         left_b = gaussian_blur(left, sigma)
         right_b = gaussian_blur(right, sigma)
         model.src_offset.requires_grad_(args.learn_src and epoch >= args.src_start_epoch)
@@ -267,6 +365,8 @@ def main():
                 loss, parts = total_loss(model, left_b, right_b, args)
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
+                if sob is not None:
+                    sob.apply_(model)
                 opt.step()
                 model.project_()
                 history.append(dict(iter=step, epoch=epoch, sigma=sigma, total=loss.item(),
@@ -286,6 +386,9 @@ def main():
             + (f"  iters={sum(h['epoch'] == epoch for h in history)}  lam={history[-1]['lam']:.1e}"
                if args.optimizer == "lm" else "")
             + f"  t={time.perf_counter() - t_start:.1f}s"
+            + (f"  vert={h['vert']:.2e}" if args.w_vert > 0 else "")
+            + (f"  smooth2={h['smooth2']:.4f}" if args.w_smooth2 > 0 else "")
+            + (f"  sobolev_lam={sob_lam:.2f}" if sob_lam is not None and args.optimizer == "adam" else "")
             + (f"  epi(med)={model.epipolar_error().median().item():.3f}px" if model.F_n is not None else "")
             + (f"  src_drift={(model.src - model.src_init).norm(dim=-1).mean().item():.3f}px" if args.learn_src else "")
         )
@@ -308,30 +411,38 @@ def main():
         diff_before = (left - right).abs().mean(1, keepdim=True)
         diff_after = (warped - right).abs().mean(1, keepdim=True) * mask
 
-    save_image(warped, os.path.join(args.out, "warped_left.png"))
-    save_image(mask, os.path.join(args.out, "valid_mask.png"))
+    # default outputs: inputs, |Left - Right| and |warped Left - Right| (x4), initial mesh (mesh_left.png,
+    # saved above), warped Left with and without the final mesh, src -> dst displacement vectors, result.pt (+ metrics.txt from eval_middlebury.py)
+    save_image(left, os.path.join(args.out, "left.png"))
+    save_image(right, os.path.join(args.out, "right.png"))
     save_image((diff_before * 4).clamp(0, 1), os.path.join(args.out, "absdiff_before.png"))
     save_image((diff_after * 4).clamp(0, 1), os.path.join(args.out, "absdiff_after.png"))
     flipped = model.flipped() if args.allow_flip else None
+    save_image(warped, os.path.join(args.out, "warped_left.png"))  # = mesh_right.png without the mesh
     save_mesh_overlay(warped, model.dst, model.tris, os.path.join(args.out, "mesh_right.png"), highlight=flipped)
-    if args.learn_src or args.allow_flip:
-        save_mesh_overlay(left, model.src, model.tris, os.path.join(args.out, "mesh_left_learned.png"),
-                          highlight=flipped)
+    save_flow_plot(model.src, model.dst, left, os.path.join(args.out, "flow.png"))
     epi_err = None
     if model.F_n is not None:
         with torch.no_grad():
             epi_err = model.epipolar_error().float().cpu()
-        save_epipolar_plot(right, model.F, model.src, model.dst, model.interior,
-                           os.path.join(args.out, "epipolar.png"))
         print(f"final epipolar error of control points: median {epi_err.median().item():.3f}px  "
               f"mean {epi_err.mean().item():.3f}px  >1px: {(epi_err > 1).float().mean().item() * 100:.0f}%")
     occ = model.occlusion_left() if args.allow_flip else torch.zeros(H, W, dtype=torch.bool, device=dev)
-    if args.allow_flip:
-        save_image(occ[None, None].float(), os.path.join(args.out, "occlusion_left.png"))
-        save_flow_plot(model.src_init, model.src, left, os.path.join(args.out, "src_drift.png"))
-    save_flow_plot(model.src, model.dst, left, os.path.join(args.out, "flow.png"))
-    save_loss_curve(history, os.path.join(args.out, "loss.png"))
-    mid = save_midpoint_images(model, left, right, args.out)
+    if args.save_full:
+        save_image(mask, os.path.join(args.out, "valid_mask.png"))
+        if args.learn_src or args.allow_flip:
+            save_mesh_overlay(left, model.src, model.tris, os.path.join(args.out, "mesh_left_learned.png"),
+                              highlight=flipped)
+        if model.F_n is not None:
+            save_epipolar_plot(right, model.F, model.src, model.dst, model.interior,
+                               os.path.join(args.out, "epipolar.png"))
+        if args.allow_flip:
+            save_image(occ[None, None].float(), os.path.join(args.out, "occlusion_left.png"))
+            save_flow_plot(model.src_init, model.src, left, os.path.join(args.out, "src_drift.png"))
+        save_loss_curve(history, os.path.join(args.out, "loss.png"))
+        mid = save_midpoint_images(model, left, right, args.out)
+    else:
+        mid = 0.5 * (model.src + model.dst).detach()
 
     # dense mapping: for each Right pixel, the Left pixel it comes from (H, W, 2) as (x, y)
     torch.save(
@@ -354,24 +465,25 @@ def main():
         ),
         os.path.join(args.out, "result.pt"),
     )
-    with open(os.path.join(args.out, "control_points.json"), "w") as f:
-        json.dump(
-            dict(
-                init=args.init,
-                mesh_info=mesh_info,
-                src=model.src.detach().reshape(-1, 2).tolist(),
-                src_init=model.src_init.reshape(-1, 2).tolist(),
-                dst=model.dst.detach().reshape(-1, 2).tolist(),
-                mid=mid.reshape(-1, 2).tolist(),
-                triangles=model.tris.tolist(),
-                flipped=[] if flipped is None else flipped.nonzero().flatten().tolist(),
-                F=None if model.F_n is None else model.F.detach().tolist(),
-                F_info={k: v for k, v in F_info.items() if k != "F"},
-            ),
-            f,
-        )
-    with open(os.path.join(args.out, "history.json"), "w") as f:
-        json.dump(history, f)
+    if args.save_full:
+        with open(os.path.join(args.out, "control_points.json"), "w") as f:
+            json.dump(
+                dict(
+                    init=args.init,
+                    mesh_info=mesh_info,
+                    src=model.src.detach().reshape(-1, 2).tolist(),
+                    src_init=model.src_init.reshape(-1, 2).tolist(),
+                    dst=model.dst.detach().reshape(-1, 2).tolist(),
+                    mid=mid.reshape(-1, 2).tolist(),
+                    triangles=model.tris.tolist(),
+                    flipped=[] if flipped is None else flipped.nonzero().flatten().tolist(),
+                    F=None if model.F_n is None else model.F.detach().tolist(),
+                    F_info={k: v for k, v in F_info.items() if k != "F"},
+                ),
+                f,
+            )
+        with open(os.path.join(args.out, "history.json"), "w") as f:
+            json.dump(history, f)
     print(f"saved results to {args.out}")
 
 

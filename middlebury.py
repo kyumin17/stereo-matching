@@ -183,7 +183,10 @@ def download(what: str, dest: str) -> None:
     for url in urls:
         zpath = os.path.join(dest, os.path.basename(url))
         print(f"downloading {url}")
-        urllib.request.urlretrieve(url, zpath)
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})  # server 403s the default urllib UA
+        with urllib.request.urlopen(req) as r, open(zpath, "wb") as f:
+            while chunk := r.read(1 << 20):
+                f.write(chunk)
         with zipfile.ZipFile(zpath) as z:
             z.extractall(dest)
         os.remove(zpath)

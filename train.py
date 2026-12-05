@@ -98,8 +98,8 @@ def save_epoch_images(model, left, right, left_b, right_b, warped_sharp, mask, o
     """Snapshot of the current state: sharp and blurred warps, blurred inputs, error, mask, mesh, flow."""
     os.makedirs(out_dir, exist_ok=True)
     warped_b, _ = model(left_b)
-    save_image(warped_sharp, os.path.join(out_dir, "warped_left.png"))
-    save_image(warped_b, os.path.join(out_dir, "warped_left_blur.png"))
+    save_image(warped_sharp * mask, os.path.join(out_dir, "warped_left.png"))  # no-source pixels -> black
+    save_image(warped_b * mask, os.path.join(out_dir, "warped_left_blur.png"))
     save_image(left_b, os.path.join(out_dir, "left_blur.png"))
     save_image(right_b, os.path.join(out_dir, "right_blur.png"))
     save_image(mask, os.path.join(out_dir, "valid_mask.png"))
@@ -170,9 +170,55 @@ def parse_args():
     p.add_argument("--fb-thresh", type=float, default=1.0, help="[features] LK forward-backward error threshold (px)")
     p.add_argument("--outlier-thresh", type=float, default=0.0,
                    help="[features] reject tracks deviating from neighbour median by more than this (px); 0 = off")
-    p.add_argument("--init-disp", choices=["lk", "sgbm"], default="lk",
+    p.add_argument("--init-disp", choices=["lk", "sgbm", "search", "shift"], default="lk",
                    help="initial dst positions: lk = LK tracks of the features (grid: identity); "
-                        "sgbm = OpenCV SGBM disparity sampled at every control point (dst = (x - d, y))")
+                        "sgbm = OpenCV SGBM disparity sampled at every control point (dst = (x - d, y)); "
+                        "search = exhaustive disparity search per control point + BP on the mesh (mesh_search.py); "
+                        "shift = one global disparity d* for all points: the shift of the whole Left image with the "
+                        "lowest mean error vs Right (see --shift-cost; range --search-ndisp). "
+                        "Points on the left / right border only move with --boundary free. "
+                        "With sgbm / search use a small --sigma-start (e.g. 1) so the refinement stays near it")
+    p.add_argument("--search-cost", choices=["census", "zncc"], default="census", help="[search] matching cost")
+    p.add_argument("--search-radius", type=int, default=2, help="[search] census / ZNCC window radius (px)")
+    p.add_argument("--search-lambda", type=float, default=0.05,
+                   help="[search] smoothness weight per px of disparity difference between neighbouring points")
+    p.add_argument("--search-tau", type=float, default=2.0,
+                   help="[search] truncation of the smoothness (px): larger jumps cost the same (depth edges)")
+    p.add_argument("--search-iters", type=int, default=30, help="[search] BP iterations")
+    p.add_argument("--search-slope", type=float, default=0.0,
+                   help="[search] dead zone of the smoothness: neighbours may differ by slope * distance px of "
+                        "disparity for free (slanted planes); 0 = plain truncated linear")
+    p.add_argument("--search-edge-k", type=float, default=1.0,
+                   help="[search] edge-aware weight of the smoothness: exp(-colour jump / (k * median jump)); "
+                        "smaller k = cuts more easily at image edges; 0 = no edge-awareness")
+    p.add_argument("--search-edge-min", type=float, default=0.1, help="[search] floor of the edge-aware weight")
+    p.add_argument("--search-ndisp", type=int, default=None,
+                   help="[search] disparity range 0..N-1 (default: width / 4, rounded up to 16)")
+    p.add_argument("--refine", choices=["none", "census"], default="none",
+                   help="census = after the initialization (e.g. --init-disp search), refine the per-point "
+                        "disparity by gradient descent on the census cost volume (same criterion as the search; "
+                        "slanted plane per triangle, sub-pixel). Runs before the photometric epochs: use "
+                        "--epochs 0 to keep only it")
+    p.add_argument("--refine-iters", type=int, default=300, help="[refine census] Adam iterations")
+    p.add_argument("--refine-lr", type=float, default=0.1, help="[refine census] Adam lr (px of disparity)")
+    p.add_argument("--refine-smooth", type=float, default=0.1,
+                   help="[refine census] weight of the robust second-order smoothness (plane gradient "
+                        "differences between neighbouring triangles, edge-aware)")
+    p.add_argument("--refine-agg", type=int, default=1,
+                   help="[refine census] box filter radius on the cost volume before refining (0 = off)")
+    p.add_argument("--refine-eps", type=float, default=0.01,
+                   help="[refine census] Charbonnier eps of the smoothness (smaller = closer to L1)")
+    p.add_argument("--cut-stretched", type=float, default=0.0,
+                   help="cut the triangles whose vertex disparities span more than this (px) -- they straddle a "
+                        "depth edge -- and give each of their pixels the best neighbouring surface (census cost "
+                        "+ colour), saved as disp_left in result.pt (used by eval_middlebury.py). 0 = off; e.g. 3")
+    p.add_argument("--cut-agg", type=int, default=2, help="[cut] box radius of the census cost for the choice")
+    p.add_argument("--cut-beta", type=float, default=2.0,
+                   help="[cut] weight of the colour difference between the pixel and the candidate surface")
+    p.add_argument("--shift-cost", choices=["abs", "census"], default="abs",
+                   help="[shift] error of the shifted image: abs = mean |colour difference| after a Gaussian blur "
+                        "(--shift-blur), census = census Hamming distance (robust to exposure changes)")
+    p.add_argument("--shift-blur", type=float, default=1.0, help="[shift] blur sigma (px) for --shift-cost abs")
     p.add_argument("--sgbm-ndisp", type=int, default=None,
                    help="[sgbm] disparity search range in px (default: width / 4, rounded up to 16)")
     p.add_argument("--boundary", choices=["slide", "fixed", "free"], default="slide")
@@ -296,6 +342,52 @@ def main():
         print(f"init: SGBM disparity at control points (valid {valid_sgbm.mean() * 100:.0f}% of pixels, "
               f"median d {float(np.median(disp_sgbm)):.1f}px)")
     model = model.to(dev)
+    if args.init_disp == "search":
+        from mesh_search import search_disparity
+        from piecewise_affine import segment_colour_jump
+
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            src0 = model.src_init
+            je = segment_colour_jump(left, src0[model.edges[:, 0]], src0[model.edges[:, 1]])
+            if args.search_edge_k > 0:  # edge-aware
+                ew = torch.exp(-je / (args.search_edge_k * je.median().clamp(min=1e-3))).clamp(min=args.search_edge_min)
+            else:
+                ew = torch.ones_like(je)
+            d, sinfo = search_disparity(left, right, src0, model.tris, model.edges, ew, args.search_ndisp,
+                                        args.search_cost, args.search_radius, args.search_lambda, args.search_tau,
+                                        args.search_iters, args.search_slope)
+            init = src0.clone()
+            init[:, 0] -= d
+            model.offset.copy_((init - src0) * model.mask)
+        print(f"init: exhaustive search ({args.search_cost}, D={sinfo['num_disp']}, lambda={args.search_lambda}, "
+              f"tau={args.search_tau}): BP changed {sinfo['changed_by_bp'] * 100:.0f}% of the winner-take-all "
+              f"labels, {time.perf_counter() - t0:.2f}s")
+    if args.init_disp == "shift":
+        from mesh_search import global_shift
+
+        t0 = time.perf_counter()
+        d, sh = global_shift(left, right, args.search_ndisp, args.shift_cost, args.shift_blur, args.search_radius)
+        with torch.no_grad():
+            init = model.src_init.clone()
+            init[:, 0] -= d
+            model.offset.copy_((init - model.src_init) * model.mask)
+            moved = (model.mask[:, 0] > 0).float().mean().item()
+        print(f"init: global shift d* = {d:.2f}px ({args.shift_cost}, D={sh['num_disp']}, error "
+              f"{sh['curve'][sh['d_int']]:.4f} vs {sh['curve'][0]:.4f} at d=0), {moved * 100:.0f}% of the points "
+              f"moved, {time.perf_counter() - t0:.2f}s")
+    if args.refine == "census":
+        from mesh_search import refine_census
+
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            d0 = model.src_init[:, 0] - model.dst[:, 0]
+        d, _ = refine_census(left, right, model.src_init, model.tris, d0, args.search_ndisp, args.search_radius,
+                             args.refine_agg, args.refine_iters, args.refine_lr, args.refine_smooth,
+                             args.refine_eps)
+        with torch.no_grad():
+            model.offset[:, 0].copy_(-d * model.mask[:, 0])
+        print(f"census refinement: {time.perf_counter() - t0:.2f}s")
     if args.edge_aware > 0:
         model.set_edge_weights(left, args.edge_aware, args.edge_aware_min)
         print(f"edge-aware smoothing: edge weights mean {model.edge_w.mean().item():.2f}, "
@@ -393,7 +485,7 @@ def main():
             + (f"  src_drift={(model.src - model.src_init).norm(dim=-1).mean().item():.3f}px" if args.learn_src else "")
         )
         if args.save_every and (epoch + 1) % args.save_every == 0:
-            save_image(warped_sharp, os.path.join(args.out, f"warped_epoch{epoch + 1:03d}.png"))
+            save_image(warped_sharp * mask, os.path.join(args.out, f"warped_epoch{epoch + 1:03d}.png"))
         if args.save_all:
             save_epoch_images(
                 model, left, right, left_b, right_b, warped_sharp, mask,
@@ -410,6 +502,10 @@ def main():
         coords, _ = model.dense_source_coords()
         diff_before = (left - right).abs().mean(1, keepdim=True)
         diff_after = (warped - right).abs().mean(1, keepdim=True) * mask
+        # pixels with no Left source (right border strip past the Left image's edge, occluded = flipped
+        # triangles) get an extrapolated garbage sample in forward(); they are masked out of the loss,
+        # and are shown black here instead of as smeared streaks
+        warped = warped * mask
 
     # default outputs: inputs, |Left - Right| and |warped Left - Right| (x4), initial mesh (mesh_left.png,
     # saved above), warped Left with and without the final mesh, src -> dst displacement vectors, result.pt (+ metrics.txt from eval_middlebury.py)
@@ -444,6 +540,21 @@ def main():
     else:
         mid = 0.5 * (model.src + model.dst).detach()
 
+    disp_left, cut = None, None
+    if args.cut_stretched > 0:
+        from mesh_search import cut_stretched
+
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            src_f = model.src.detach()
+            disp_left, cut, cinfo = cut_stretched(left, right, src_f, model.tris, src_f[:, 0] - model.dst[:, 0].detach(),
+                                                  args.search_ndisp, args.cut_stretched, args.search_radius,
+                                                  args.cut_agg, args.cut_beta)
+        print(f"cut stretched triangles (> {args.cut_stretched:g}px): {cinfo['cut_triangles']} "
+              f"({cinfo['cut_fraction'] * 100:.1f}%), {cinfo['cut_pixels']} pixels re-assigned, "
+              f"{time.perf_counter() - t0:.2f}s")
+        disp_left, cut = disp_left.cpu(), cut.cpu()
+
     # dense mapping: for each Right pixel, the Left pixel it comes from (H, W, 2) as (x, y)
     torch.save(
         dict(
@@ -460,6 +571,8 @@ def main():
             F_init=F0,
             epipolar_error=epi_err,
             interior=model.interior.cpu(),
+            disp_left=disp_left,  # (H, W) Left disparity after --cut-stretched (None = mesh interpolation)
+            cut=cut,  # (T,) triangles cut by --cut-stretched (drop them from a 3D mesh)
             args=vars(args),
             train_time=t_train,
         ),

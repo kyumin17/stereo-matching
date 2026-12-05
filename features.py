@@ -49,11 +49,17 @@ def detect_features(
 
     # refinement can pull two detections onto the same corner -> re-enforce min_distance.
     # goodFeaturesToTrack returns points sorted by strength, so the stronger one is kept.
-    keep = []
-    for i, p in enumerate(pts):
-        if all(np.hypot(*(p - pts[j])) >= min_distance for j in keep):
-            keep.append(i)
-    return pts[keep]
+    # (same greedy rule as before, but only the few pairs closer than min_distance are visited)
+    from scipy.spatial import cKDTree
+
+    close = cKDTree(pts).query_pairs(min_distance - 1e-9, output_type="ndarray")  # pairs i < j
+    alive = np.ones(len(pts), bool)
+    if len(close):
+        close = close[np.lexsort((close[:, 0], close[:, 1]))]  # by the weaker point j, then i
+        for i, j in close:
+            if alive[i]:  # j is dropped only by a stronger point that was itself kept
+                alive[j] = False
+    return pts[alive]
 
 
 def border_points(height: int, width: int, spacing: float) -> np.ndarray:

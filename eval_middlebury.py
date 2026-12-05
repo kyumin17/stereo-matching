@@ -10,6 +10,7 @@ Examples:
 
 Predicted disparities (pixels at the evaluated resolution):
     left view  d0(x) = x - map(x).x    map = piecewise affine Left -> Right through the (learned) mesh
+               (or result.pt's disp_left, written by train.py --cut-stretched)
     right view d1(x) = right_to_left_coords(x).x - x        (only if the scene has disp1, i.e. 2014 full scenes)
     vertical   dy(x) = map(x).y - y                          (GT is 0 for a rectified pair)
 Metrics: EPE (mean |d - d_gt|), RMSE, bad-t (% of pixels with error > t px), on all GT pixels ("all")
@@ -88,6 +89,9 @@ def evaluate(result: dict, scene: dict, thresholds, out_dir: str | None = None, 
     xs = torch.arange(W, dtype=torch.float64)[None, :].expand(H, W)
     ys = torch.arange(H, dtype=torch.float64)[:, None].expand(H, W)
     d0 = torch.where(ok, xs - fwd[..., 0], torch.full_like(gt0, float("nan")))
+    if result.get("disp_left") is not None:  # train.py --cut-stretched: per-pixel disparity at depth edges
+        d0 = result["disp_left"].double()
+        ok = torch.isfinite(d0)
     dy0 = fwd[..., 1] - ys
 
     has_gt = torch.isfinite(gt0)
@@ -190,6 +194,9 @@ def main():
     p.add_argument("--max-side", type=int, default=None,
                    help="resize (must match train.py; taken from result.pt when evaluating existing results)")
     p.add_argument("--train", action="store_true", help="run train.py first (arguments after -- are passed on)")
+    p.add_argument("--calib-ndisp", action="store_true",
+                   help="pass the scene's disparity range (calib.txt ndisp, scaled to the evaluated size) to train.py "
+                        "as --search-ndisp / --sgbm-ndisp (unless given after --)")
     p.add_argument("--save-full", action="store_true",
                    help="also save disp_err.png and metrics.json, and pass --save-full to train.py")
     p.add_argument("--thresholds", type=float, nargs="+", default=[0.5, 1.0, 2.0, 4.0], help="bad-t thresholds (px)")
@@ -206,6 +213,12 @@ def main():
         max_side = args.max_side
         if args.train:
             extra = ["--save-full"] if args.save_full and "--save-full" not in train_args else []
+            if args.calib_ndisp:
+                sc0 = load_scene(sdir, max_side, args.right)
+                nd = int(np.ceil(sc0["calib"]["ndisp"] * sc0["scale"]))
+                for flag in ("--search-ndisp", "--sgbm-ndisp"):
+                    if flag not in train_args:
+                        extra += [flag, str(nd)]
             run_train(load_scene(sdir, max_side, args.right), out_dir, max_side, train_args + extra)
         if not os.path.exists(rpath):
             print(f"[skip] {name}: no {rpath} (use --train)")

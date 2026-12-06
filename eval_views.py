@@ -11,7 +11,7 @@ Examples:
 
 1. Match Left -> Right on a mesh, and Right -> Left on a second mesh laid over the Right image (it sees the background
    hidden from the Left camera).
-     --mesh grid: regular grid, one disparity per vertex (exhaustive search + census refinement, as in train.py)
+     --mesh grid: regular grid, one disparity per vertex (exhaustive search + census refinement)
      --mesh slic: superpixels, one slanted plane per superpixel, torn at depth edges (superpixel_stereo.py)
 2. Lift the vertices of each mesh to 3D and project them into the target camera.
 3. Every triangle keeps its 3 vertices and brings its piece of the image along, affinely deformed by where they land.
@@ -38,7 +38,7 @@ import numpy as np
 import torch
 
 from mesh_search import refine_census, search_disparity
-from middlebury import is_multiview, list_scenes, load_multiview_scene, multiview_camera
+from middlebury import list_scenes, load_multiview_scene, multiview_camera
 from neural_passthrough import is_sequence, list_sequences, load_frame
 from piecewise_affine import (
     make_grid_points,
@@ -48,7 +48,6 @@ from piecewise_affine import (
     triangle_flipped,
     warp_by_mesh,
 )
-from reproject import scaled_intrinsics
 from superpixel_stereo import Mesh, match_superpixels
 from utils import gaussian_blur, save_image
 
@@ -62,7 +61,7 @@ def match_mesh(ref: torch.Tensor, other: torch.Tensor, rows: int, cols: int, ndi
                tau: float = 2.0, slope: float = 0.2, refine_iters: int = 300) -> Mesh:
     """Grid mesh on ``ref`` with a disparity per vertex: ref (x, y) <-> other (x - d, y).
 
-    Same steps as train.py --init grid --init-disp search --refine census --boundary free --epochs 0.
+    Exhaustive search with belief propagation (mesh_search), then continuous refinement on the census cost.
     """
     _, _, H, W = ref.shape
     src = make_grid_points(H, W, rows, cols).reshape(-1, 2).to(ref.device)
@@ -85,6 +84,16 @@ def match_both(left: torch.Tensor, right: torch.Tensor, match, **kw) -> tuple[Me
 
 
 # ---------------- rendering ----------------
+def scaled_intrinsics(K: np.ndarray, sx: float, sy: float) -> torch.Tensor:
+    """Intrinsics after resizing the image by (sx, sy); pixel centres are at integer coordinates."""
+    K = torch.tensor(K, dtype=torch.float64)
+    K[0, 0] *= sx
+    K[1, 1] *= sy
+    K[0, 2] = (K[0, 2] + 0.5) * sx - 0.5
+    K[1, 2] = (K[1, 2] + 0.5) * sy - 0.5
+    return K
+
+
 def lift(src: torch.Tensor, d: torch.Tensor, K: torch.Tensor, centre: torch.Tensor, baseline: float,
          doffs: float) -> torch.Tensor:
     """(V, 3) world points (mm, Left camera frame) of image points ``src`` with disparity d, seen by (K, centre)."""
@@ -252,7 +261,7 @@ def main():
                                                     simplify=args.simplify, weld=args.weld,
                                                     refine_iters=args.refine_iters)
 
-    dirs = args.scene or [d for d in list_scenes(args.root) if is_multiview(d)] + list_sequences(args.root)
+    dirs = args.scene or list_scenes(args.root) + list_sequences(args.root)
     if not dirs:
         sys.exit("no Middlebury 2005 / 2006 scenes or NeuralPassthrough sequences found")
     rows = []

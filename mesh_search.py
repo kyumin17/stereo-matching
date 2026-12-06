@@ -11,10 +11,10 @@ delta_ij = slope * |src_i - src_j| is a dead zone: neighbours on a slanted plane
 to slope px of disparity per px of distance, and are not penalized for it (a plain truncated-linear term
 flattens slanted floors / tables).
 
-1. cost_volume:  C(d, y, x) = matching cost of Left (x, y) <-> Right (x - d, y)   (census or ZNCC)
+1. cost_volume:  C(d, y, x) = matching cost of Left (x, y) <-> Right (x - d, y)   (census)
 2. vertex_unary: U_v(d) = barycentric-weighted mean of C(d, .) over the triangles around v
-                 (fronto-parallel approximation inside each triangle; the continuous refinement in
-                 train.py fixes the slant afterwards)
+                 (fronto-parallel approximation inside each triangle; refine_census fixes the slant
+                 afterwards)
 3. mesh_bp:      min-sum BP; a truncated-linear message is computed in O(D) with two cummin passes
 4. sub-pixel:    parabola through the belief around its minimum
 """
@@ -60,47 +60,26 @@ def _popcount64(x: torch.Tensor) -> torch.Tensor:
     return (x * 0x0101010101010101) >> 56 & 0xFF
 
 
-def _local_stats(g: torch.Tensor, r: int):
-    k = 2 * r + 1
-    mean = F.avg_pool2d(F.pad(g, (r, r, r, r), mode="replicate"), k, stride=1)
-    sq = F.avg_pool2d(F.pad(g * g, (r, r, r, r), mode="replicate"), k, stride=1)
-    return mean, (sq - mean * mean).clamp(min=1e-6).sqrt()
-
-
 @torch.no_grad()
-def cost_volume(left: torch.Tensor, right: torch.Tensor, num_disp: int, kind: str = "census",
-                radius: int = 2) -> torch.Tensor:
+def cost_volume(left: torch.Tensor, right: torch.Tensor, num_disp: int, radius: int = 2) -> torch.Tensor:
     """(D, H, W) matching cost in [0, 1] of Left (x, y) vs Right (x - d, y) for d = 0..D-1.
 
-    census: Hamming distance of (2r+1)^2 census codes / bits.  zncc: (1 - ZNCC) / 2 over a (2r+1)^2 window.
+    The cost is the Hamming distance of the (2r+1)^2 census codes / number of bits.
     Pixels whose match falls outside the Right image get the volume's median cost (no evidence either way).
     """
     gl, gr = _gray(left), _gray(right)
     _, _, H, W = gl.shape
     C = torch.empty(num_disp, H, W, device=left.device)
-    if kind == "census":
-        cl, cr = _census(gl, radius), _census(gr, radius)
-        nb = cl.shape[0]
-        if nb <= 62:  # pack the bits into one int64 per pixel: all disparities at once, popcount by bit tricks
-            ql, qr = _pack_bits(cl), _pack_bits(cr)  # (H, W) int64
-            qr_pad = torch.cat([qr.new_zeros(H, num_disp - 1), qr], 1)  # (H, W + D - 1), Right shifted by d
-            shifted = qr_pad.unfold(1, W, 1).flip(1).permute(1, 0, 2)  # (D, H, W): shifted[d, y, x] = qr[y, x - d]
-            C.copy_(_popcount64(ql[None] ^ shifted).float() / nb)
-        else:
-            for d in range(num_disp):
-                C[d, :, d:] = (cl[:, :, d:] ^ cr[:, :, : W - d]).sum(0).float() / nb
-    elif kind == "zncc":
-        k = 2 * radius + 1
-        ml, sl = _local_stats(gl, radius)
-        mr, sr = _local_stats(gr, radius)
-        for d in range(num_disp):
-            prod = torch.zeros_like(gl)
-            prod[..., d:] = gl[..., d:] * gr[..., : W - d]
-            e = F.avg_pool2d(F.pad(prod, (radius, radius, radius, radius), mode="replicate"), k, stride=1)
-            zn = (e[..., d:] - ml[..., d:] * mr[..., : W - d]) / (sl[..., d:] * sr[..., : W - d])
-            C[d, :, d:] = ((1 - zn.clamp(-1, 1)) / 2)[0, 0]
+    cl, cr = _census(gl, radius), _census(gr, radius)
+    nb = cl.shape[0]
+    if nb <= 62:  # pack the bits into one int64 per pixel: all disparities at once, popcount by bit tricks
+        ql, qr = _pack_bits(cl), _pack_bits(cr)  # (H, W) int64
+        qr_pad = torch.cat([qr.new_zeros(H, num_disp - 1), qr], 1)  # (H, W + D - 1), Right shifted by d
+        shifted = qr_pad.unfold(1, W, 1).flip(1).permute(1, 0, 2)  # (D, H, W): shifted[d, y, x] = qr[y, x - d]
+        C.copy_(_popcount64(ql[None] ^ shifted).float() / nb)
     else:
-        raise ValueError(kind)
+        for d in range(num_disp):
+            C[d, :, d:] = (cl[:, :, d:] ^ cr[:, :, : W - d]).sum(0).float() / nb
     outside = torch.arange(W, device=C.device)[None, None] < torch.arange(num_disp, device=C.device)[:, None, None]
     outside = outside.expand(-1, H, -1)  # (D, H, W): match x - d falls left of the Right image
     fill = C[:, ::7, ::7][~outside[:, ::7, ::7]].median()  # median of a subsample of the in-image costs
@@ -131,19 +110,8 @@ def vertex_unary(C: torch.Tensor, src: torch.Tensor, tris: torch.Tensor) -> torc
     return U
 
 
-def _window_min(h: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
-    """g(d') = min_{|d - d'| <= delta} h(d), delta (M,) integer per row."""
-    out = h.clone()
-    for r in torch.unique(delta).tolist():
-        if r <= 0:
-            continue
-        rows = (delta == r).nonzero().flatten()
-        out[rows] = -F.max_pool1d(-h[rows][:, None], 2 * r + 1, stride=1, padding=r)[:, 0]
-    return out
-
-
 def _window_min_sorted(h: torch.Tensor, groups: list[tuple[int, int, int]]) -> torch.Tensor:
-    """Same as _window_min for rows already sorted by delta: groups = [(start, end, delta)] contiguous
+    """g(d') = min_{|d - d'| <= delta} h(d) for rows sorted by delta: groups = [(start, end, delta)] contiguous
     slices, computed once before the BP loop (no GPU->CPU sync, no gather/scatter per iteration)."""
     out = h.clone()
     for a, b, r in groups:
@@ -216,12 +184,12 @@ def subpixel(belief: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
 @torch.no_grad()
 def search_disparity(left: torch.Tensor, right: torch.Tensor, src: torch.Tensor, tris: torch.Tensor,
                      edges: torch.Tensor, edge_w: torch.Tensor | None = None, num_disp: int | None = None,
-                     cost: str = "census", radius: int = 2, lam: float = 0.05, tau: float = 2.0,
+                     radius: int = 2, lam: float = 0.05, tau: float = 2.0,
                      iters: int = 30, slope: float = 0.0) -> tuple[torch.Tensor, dict]:
     """Disparity (V,) of every control point by exhaustive search + BP on the mesh. dst = (x - d, y)."""
     _, _, H, W = left.shape
     D = num_disp or int(math.ceil(W / 4 / 16) * 16)
-    C = cost_volume(left, right, D, cost, radius)
+    C = cost_volume(left, right, D, radius)
     U = vertex_unary(C, src, tris)
     w = torch.ones(edges.shape[0], device=U.device) if edge_w is None else edge_w.to(U.device)
     delta = None
@@ -280,7 +248,7 @@ def refine_census(left: torch.Tensor, right: torch.Tensor, src: torch.Tensor, tr
     _, _, H, W = left.shape
     D = num_disp or int(math.ceil(W / 4 / 16) * 16)
     with torch.no_grad():
-        C = cost_volume(left, right, D, "census", radius)
+        C = cost_volume(left, right, D, radius)
         if agg > 0:
             k = 2 * agg + 1
             C = F.avg_pool2d(F.pad(C[None], (agg, agg, agg, agg), mode="replicate"), k, stride=1)[0]
@@ -347,108 +315,3 @@ def refine_census(left: torch.Tensor, right: torch.Tensor, src: torch.Tensor, tr
         print(f"census refinement: data {data0:.4f} -> {data1:.4f}, smooth {smooth0:.4f} -> {smooth1:.4f}, "
               f"vertex d moved {info['mean_move']:.2f}px on average (max {info['max_move']:.1f})")
     return d, info
-
-
-def _triangle_planes(src: torch.Tensor, tris: torch.Tensor, d: torch.Tensor) -> torch.Tensor:
-    """(T, 3) plane (a, b, c) of every triangle: d(x, y) = a x + b y + c through its 3 vertex disparities."""
-    Minv = _triangle_gradient_op(src, tris).to(d.dtype)
-    dv = d[tris]  # (T, 3)
-    g = (Minv @ torch.stack([dv[:, 1] - dv[:, 0], dv[:, 2] - dv[:, 0]], -1)[..., None])[..., 0]  # (T, 2)
-    p0 = src[tris[:, 0]].to(d.dtype)
-    return torch.cat([g, (dv[:, 0] - (g * p0).sum(-1))[:, None]], -1)
-
-
-@torch.no_grad()
-def cut_stretched(left: torch.Tensor, right: torch.Tensor, src: torch.Tensor, tris: torch.Tensor, d: torch.Tensor,
-                  num_disp: int | None = None, thresh: float = 3.0, radius: int = 2, agg: int = 2,
-                  beta: float = 0.0) -> tuple[torch.Tensor, torch.Tensor, dict]:
-    """Cut the triangles stretched across a depth edge and re-assign their pixels.
-
-    A triangle whose vertex disparities span more than ``thresh`` px straddles a depth discontinuity: linear
-    interpolation inside it draws a slanted "rubber sheet" between the foreground and the background. Every
-    pixel inside such a triangle instead picks one of the candidate surfaces next to it:
-        - the plane of every non-stretched triangle sharing a vertex with it (foreground / background side),
-        - a fronto-parallel plane at each of its 3 vertex disparities (fallback if no neighbour is valid),
-    the one with the lowest box-aggregated (radius ``agg``) census cost at that pixel, plus ``beta`` times the
-    mean absolute colour difference between the pixel and the candidate's surface (mean colour of the
-    triangle / colour at the vertex).
-
-    Returns (disp (H, W) dense Left disparity, NaN outside the mesh; cut (T,) bool; info).
-    """
-    _, _, H, W = left.shape
-    dev = src.device
-    D = num_disp or int(math.ceil(W / 4 / 16) * 16)
-    d = d.to(dev).float()
-    T, V = tris.shape[0], src.shape[0]
-
-    tri = rasterize_triangles(src, tris, H, W)  # (H*W,)
-    pix_ids = (tri >= 0).nonzero().flatten()
-    t_of = tri[pix_ids]
-    pix = torch.stack([pix_ids % W, pix_ids // W], -1).float()
-    planes = _triangle_planes(src.float(), tris, d)  # (T, 3)
-    disp = torch.full((H * W,), float("nan"), device=dev)
-    disp[pix_ids] = (planes[t_of, :2] * pix).sum(-1) + planes[t_of, 2]
-
-    dv = d[tris]
-    cut = (dv.max(1).values - dv.min(1).values) > thresh
-    info = dict(cut_triangles=int(cut.sum()), cut_fraction=float(cut.float().mean()), cut_pixels=0)
-    if not cut.any():
-        return disp.view(H, W), cut, info
-
-    # candidate surfaces: all triangle planes, then one fronto-parallel plane per vertex
-    fronto = torch.stack([torch.zeros_like(d), torch.zeros_like(d), d], -1)  # (V, 3)
-    all_planes = torch.cat([planes, fronto], 0)  # (T + V, 3)
-    img = left[0].reshape(3, -1)
-    tri_col = torch.zeros(T, 3, device=dev).index_add_(0, t_of, img[:, pix_ids].T)
-    tri_col /= torch.bincount(t_of, minlength=T).clamp(min=1)[:, None].float()
-    vx = src[:, 0].round().long().clamp(0, W - 1)
-    vy = src[:, 1].round().long().clamp(0, H - 1)
-    blur = F.avg_pool2d(F.pad(left, (2, 2, 2, 2), mode="replicate"), 5, stride=1)[0]
-    vert_col = blur[:, vy, vx].T  # (V, 3)
-    all_col = torch.cat([tri_col, vert_col], 0)
-
-    # vertex -> incident triangles, padded table (V, maxdeg), -1 = none
-    vt = tris.flatten()
-    tt = torch.arange(T, device=dev).repeat_interleave(3)
-    order = torch.argsort(vt, stable=True)
-    vt, tt = vt[order], tt[order]
-    deg = torch.bincount(vt, minlength=V)
-    start = torch.cumsum(deg, 0) - deg
-    slot = torch.arange(len(vt), device=dev) - start[vt]
-    table = torch.full((V, int(deg.max())), -1, dtype=torch.long, device=dev)
-    table[vt, slot] = tt
-
-    cut_ids = cut.nonzero().flatten()
-    cand = table[tris[cut_ids]].reshape(len(cut_ids), -1)  # (Tc, 3 * maxdeg) neighbouring triangles
-    ok = cand >= 0
-    ok &= ~cut[cand.clamp(min=0)]  # only surfaces that are not themselves stretched
-    cand = torch.cat([cand, T + tris[cut_ids]], 1)  # + fronto-parallel planes of the 3 own vertices
-    ok = torch.cat([ok, torch.ones(len(cut_ids), 3, dtype=torch.bool, device=dev)], 1)
-    slot_of_cut = torch.full((T,), -1, dtype=torch.long, device=dev)
-    slot_of_cut[cut_ids] = torch.arange(len(cut_ids), device=dev)
-
-    C = cost_volume(left, right, D, "census", radius)
-    if agg > 0:
-        k = 2 * agg + 1
-        C = F.avg_pool2d(F.pad(C[None], (agg, agg, agg, agg), mode="replicate"), k, stride=1)[0]
-    Cf = C.reshape(D, -1)
-
-    sel = cut[t_of]
-    p_ids, p_xy = pix_ids[sel], pix[sel]
-    s = slot_of_cut[t_of[sel]]
-    pc, pok = cand[s], ok[s]  # (Pc, K)
-    pl = all_planes[pc]  # (Pc, K, 3)
-    dk = (pl[..., :2] * p_xy[:, None]).sum(-1) + pl[..., 2]  # (Pc, K) candidate disparity at the pixel
-    pok &= (dk >= 0) & (dk <= D - 1)
-    dc = dk.clamp(0, D - 1 - 1e-4)
-    d0 = dc.floor().long()
-    a = dc - d0
-    cost = (1 - a) * Cf[d0, p_ids[:, None]] + a * Cf[d0 + 1, p_ids[:, None]]
-    if beta > 0:
-        cost = cost + beta * (img[:, p_ids].T[:, None] - all_col[pc]).abs().mean(-1)
-    cost = torch.where(pok, cost, torch.full_like(cost, float("inf")))
-    best = cost.argmin(1)
-    has = pok.any(1)
-    disp[p_ids[has]] = dk[has, best[has]]
-    info["cut_pixels"] = int(has.sum())
-    return disp.view(H, W), cut, info

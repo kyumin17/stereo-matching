@@ -249,30 +249,3 @@ def build_slic_mesh(left: torch.Tensor, n_segments: int = 300, compactness: floa
     if with_regions:
         res += (torch.from_numpy(_triangle_regions(tris, out["segments"], len(V2))),)
     return res
-
-
-def lk_init_dst(left: torch.Tensor, right: torch.Tensor, src: torch.Tensor, tris: torch.Tensor,
-                fb_thresh: float = 1.0) -> torch.Tensor:
-    """Initial dst by LK tracking of every vertex; failed vertices take the median of tracked neighbours."""
-    from features import _neighbours, _to_gray_u8, track_lk
-
-    pts = src.numpy().astype(np.float32)
-    dst, ok = track_lk(_to_gray_u8(left), _to_gray_u8(right), pts, fb_thresh)
-    disp = np.where(ok[:, None], dst - pts, np.nan)
-    nb = _neighbours(len(pts), tris.numpy())
-    glob = np.nanmedian(disp, 0) if ok.any() else np.zeros(2)
-    for _ in range(len(pts)):
-        todo = np.nonzero(np.isnan(disp[:, 0]))[0]
-        if len(todo) == 0:
-            break
-        changed = False
-        for i in todo:
-            v = [disp[j] for j in nb[i] if not np.isnan(disp[j, 0])]
-            if v:
-                disp[i] = np.median(v, 0)
-                changed = True
-        if not changed:
-            disp[np.isnan(disp[:, 0])] = glob
-            break
-    print(f"slic mesh: LK tracked {int(ok.sum())}/{len(pts)} vertices")
-    return torch.from_numpy((pts + disp).astype(np.float32))

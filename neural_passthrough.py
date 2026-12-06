@@ -20,7 +20,6 @@ import os
 import zipfile
 
 import numpy as np
-import torch
 
 from middlebury import _open_url
 from utils import load_image

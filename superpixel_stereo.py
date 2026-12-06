@@ -227,7 +227,7 @@ def match_superpixels(ref: torch.Tensor, other: torch.Tensor, ndisp: int, n_segm
     src, tris, _, _, region = build_slic_mesh(ref, n_segments, compactness, simplify, with_regions=True)
     src, tris, region = src.to(ref.device), tris.to(ref.device), region.to(ref.device)
     rg = build_regions(ref, src, tris, region)
-    C = cost_volume(ref, other, ndisp, "census", 2)
+    C = cost_volume(ref, other, ndisp)
     d = search_regions(C, rg)
     if refine_iters > 0:
         pl = refine_planes(C, rg, d, refine_iters, seam=seam)[region]  # (T, 3)

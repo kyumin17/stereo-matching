@@ -17,8 +17,9 @@ Examples:
 3. Every triangle keeps its 3 vertices and brings its piece of the image along, affinely deformed by where they land.
    Triangles that straddle a depth edge (vertex disparities span more than --cut px) are dropped, as are flipped
    ones; overlaps are resolved by a z-buffer. A torn (slic) mesh has no such triangles, so --cut is off there.
-4. Left is the default source. Pixels it does not cover are taken from Right; what neither covers stays black.
-5. --fill (optional): the remaining holes are covered with the dropped (stretched) triangles of the Left mesh (slic: triangles that bridge its tears), taking
+4. The input camera closer to the target is the main source (Left if equally far). Pixels it does not cover are taken
+   from the other one; what neither covers stays black.
+5. --fill (optional): the remaining holes are covered with the dropped (stretched) triangles of the main mesh (slic: triangles that bridge its tears), taking
    their texture from the Right image, where they are wide (shrunk = sharp, instead of stretched = smeared). Their
    depth is still a slanted sheet between foreground and background, so the content can be misplaced.
 
@@ -147,7 +148,7 @@ def synthesize(scene: dict, meshes: tuple, target: dict, cut: float = 3.0, fill:
     cameras are parallel (no rotation), the centre can be anywhere, not only on the baseline.
 
     fill: what to do with the pixels that neither mesh covers: "none" = black; "right" = the dropped triangles of the
-          Left mesh with their texture from Right (from Left where they leave the Right image); "near" = the same,
+          main mesh with their texture from Right (from Left where they leave the Right image); "near" = the same,
           but starting with the image whose camera is closer to the target.
     Returns (image, from_left, from_right, filled, outside), bool masks (H, W). The first three are disjoint.
     outside: pixels that look past the border of both input images (not even a stretched triangle gets there).
@@ -162,18 +163,24 @@ def synthesize(scene: dict, meshes: tuple, target: dict, cut: float = 3.0, fill:
         out.append(render_mesh(img.to(dev), mesh, pts[-1], K, R, c, cut))
         seen.append(render_mesh(img.to(dev), mesh, pts[-1], K, R, c, gaps=True)[1] > 0)
     (il, ml), (ir, mr) = out
-    from_l = ml > 0
-    from_r = (mr > 0) & ~from_l
+    from_l, from_r = ml > 0, mr > 0
+    dist_l, dist_r = (c - cam_l[1]).norm(), (c - cam_r[1]).norm()
+    right_first = bool(dist_r < dist_l)
+    if right_first:
+        from_l = from_l & ~from_r
+    else:
+        from_r = from_r & ~from_l
     image, covered = il * from_l + ir * from_r, from_l | from_r
     filled = torch.zeros_like(covered)
     if fill != "none":
-        mesh = meshes[0]
-        in_right = torch.stack([mesh.src[:, 0] - mesh.d, mesh.src[:, 1]], -1)
-        sources = [(scene["right"], in_right), (scene["left"], mesh.src)]
-        if fill == "near" and (c - cam_l[1]).norm() < (c - cam_r[1]).norm():
+        mesh = meshes[int(right_first)]
+        match = torch.stack([mesh.src[:, 0] + (mesh.d if right_first else -mesh.d), mesh.src[:, 1]], -1)
+        in_left, in_right = (match, mesh.src) if right_first else (mesh.src, match)
+        sources = [(scene["right"], in_right), (scene["left"], in_left)]
+        if fill == "near" and dist_l < dist_r:
             sources.reverse()
         for img, tex in sources:  # no cut: only the dropped triangles can reach the pixels that are still empty
-            im, m = render_mesh(img.to(dev), mesh, pts[0], K, R, c, tex=tex, gaps=True)
+            im, m = render_mesh(img.to(dev), mesh, pts[int(right_first)], K, R, c, tex=tex, gaps=True)
             new = (m > 0) & ~covered & ~filled
             image = image + im * new
             filled |= new

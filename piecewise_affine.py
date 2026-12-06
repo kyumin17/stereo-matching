@@ -168,7 +168,9 @@ def warp_by_mesh(
     d = to_pts[vid]
     lam, _ = _barycentric(pix, d[:, 0], d[:, 1], d[:, 2])
     coords = (lam[..., None] * from_pts[vid]).sum(1)
-    valid &= (coords[:, 0] >= 0) & (coords[:, 0] <= W - 1) & (coords[:, 1] >= 0) & (coords[:, 1] <= H - 1)
+    tol = 1e-2  # px: rounding must not blank the border rows / columns (padding_mode covers the overshoot)
+    valid &= (coords[:, 0] >= -tol) & (coords[:, 0] <= W - 1 + tol)
+    valid &= (coords[:, 1] >= -tol) & (coords[:, 1] <= H - 1 + tol)
     gx = coords[:, 0] / (W - 1) * 2 - 1
     gy = coords[:, 1] / (H - 1) * 2 - 1
     grid = torch.stack([gx, gy], dim=-1).reshape(1, H, W, 2).expand(B, -1, -1, -1).to(img.dtype)

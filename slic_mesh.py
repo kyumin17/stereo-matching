@@ -132,12 +132,32 @@ def _crossing_segments(V: np.ndarray, S: np.ndarray) -> np.ndarray:
     return np.nonzero(bad)[0]
 
 
+def _triangle_regions(tris: np.ndarray, segments: np.ndarray, n_verts: int) -> np.ndarray:
+    """(T,) int64: connected components of the triangles, where ``segments`` (constraint edges) separate neighbours."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    T = len(tris)
+    edge_key = lambda e: np.sort(e, 1).astype(np.int64) @ np.array([n_verts, 1])  # noqa: E731
+    key = edge_key(np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]))
+    t = np.tile(np.arange(T), 3)
+    free = ~np.isin(key, edge_key(segments))
+    key, t = key[free], t[free]
+    order = np.argsort(key, kind="stable")
+    key, t = key[order], t[order]
+    i = np.nonzero(key[1:] == key[:-1])[0]
+    adj = coo_matrix((np.ones(len(i)), (t[i], t[i + 1])), shape=(T, T))
+    return connected_components(adj, directed=False)[1].astype(np.int64)
+
+
 def build_slic_mesh(left: torch.Tensor, n_segments: int = 300, compactness: float = 10.0, simplify: float = 3.0,
-                    max_edge: float | None = None):
+                    max_edge: float | None = None, with_regions: bool = False):
     """SLIC-aligned triangle mesh over the Left image.
 
     Returns (src (N, 2) float32 tensor of pixel coords (x, y), tris (T, 3) long tensor, SLIC labels (H, W),
     info dict).
+    with_regions: also return region (T,) long tensor, the region of each triangle: the mesh cut along the (simplified)
+    superpixel boundaries falls apart into these pieces.
     max_edge: longest allowed boundary segment in px (default: 1.25 * typical superpixel size).
     """
     import cv2
@@ -225,7 +245,10 @@ def build_slic_mesh(left: torch.Tensor, n_segments: int = 300, compactness: floa
                 max_edge=float(max_edge), simplify=float(simplify), chains_less_simplified=int(n_reduced))
     print(f"slic mesh: {info['n_segments']} superpixels, {info['num_vertices']} vertices, "
           f"{info['num_triangles']} triangles")
-    return torch.from_numpy(V2.astype(np.float32)), torch.from_numpy(tris.astype(np.int64)), labels, info
+    res = (torch.from_numpy(V2.astype(np.float32)), torch.from_numpy(tris.astype(np.int64)), labels, info)
+    if with_regions:
+        res += (torch.from_numpy(_triangle_regions(tris, out["segments"], len(V2))),)
+    return res
 
 
 def lk_init_dst(left: torch.Tensor, right: torch.Tensor, src: torch.Tensor, tris: torch.Tensor,

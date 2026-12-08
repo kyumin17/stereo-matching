@@ -8,143 +8,94 @@ nodes are coupled by a truncated smoothness term. The resulting MRF is solved wi
 delta_ij is a dead zone, proportional to the distance of the nodes: neighbours on a slanted plane legitimately differ
 in disparity, and are not penalized for it (a plain truncated-linear term flattens slanted floors / tables).
 
-1. cost_volume: C(d, y, x) = matching cost of Left (x, y) <-> Right (x - d, y)   (census)
-2. mesh_bp:     min-sum BP; a truncated-linear message is computed in O(D) with two cummin passes
-3. subpixel:    parabola through the belief around its minimum
+1. region_costs: U_v(d) = matching cost (census) of region v at disparity d
+2. mesh_bp: min-sum BP
+3. subpixel: parabola through the belief around its minimum
+
+1 and 2 are in mesh_search.cpp, compiled on first use.
 """
 
 from __future__ import annotations
 
+import ctypes
+import functools
+import os
+
+import numpy as np
 import torch
-import torch.nn.functional as F
+
+from utils import load_cpp
+
+THREADS = max((os.cpu_count() or 1) // 2, 1)  # per call; region_stereo.py matches two images at the same time
 
 
-def _gray(img: torch.Tensor) -> torch.Tensor:
-    """(1, 3, H, W) -> (1, 1, H, W)."""
-    w = torch.tensor([0.299, 0.587, 0.114], device=img.device, dtype=img.dtype).view(1, 3, 1, 1)
-    return (img * w).sum(1, keepdim=True)
+@functools.cache
+def _lib() -> ctypes.CDLL:
+    lib = load_cpp("mesh_search")
+    f32, f64, i32, u32 = (np.ctypeslib.ndpointer(t, flags="C_CONTIGUOUS")
+                          for t in (np.float32, np.float64, np.int32, np.uint32))
+    n, x = ctypes.c_int32, ctypes.c_float
+    lib.census.argtypes = [f32, n, n, n, u32]
+    lib.census.restype = None
+    lib.median_cost.argtypes = [u32, u32, n, n, n, n]
+    lib.median_cost.restype = x
+    lib.region_costs.argtypes = [u32, u32, n, n, f64, f32, i32, n, n, n, x, x, x, n, f32]
+    lib.region_costs.restype = None
+    lib.belief_propagation.argtypes = [f32, i32, f32, i32, n, n, n, x, x, n, n, f32]
+    lib.belief_propagation.restype = None
+    return lib
 
 
-def _census(g: torch.Tensor, r: int) -> torch.Tensor:
-    """(1, 1, H, W) -> (K, H, W) bool, K = (2r+1)^2 - 1: neighbour brighter than the centre."""
-    k = 2 * r + 1
-    patches = F.unfold(F.pad(g, (r, r, r, r), mode="replicate"), k)[0]  # (k*k, H*W)
-    centre = patches[k * k // 2]
-    bits = torch.cat([patches[: k * k // 2], patches[k * k // 2 + 1:]], 0) > centre
-    return bits.view(-1, *g.shape[-2:])
+def census(img: torch.Tensor) -> np.ndarray:
+    """(H, W) uint32 code of every pixel of img (1, 3, H, W): which of its 24 neighbours (5 x 5) are brighter."""
+    H, W = img.shape[-2:]
+    r, g, b = img[0].numpy()
+    codes = np.empty((H, W), np.uint32)
+    _lib().census(np.ascontiguousarray(0.299 * r + 0.587 * g + 0.114 * b, np.float32), H, W, THREADS, codes)
+    return codes
 
 
-def _pack_bits(bits: torch.Tensor) -> torch.Tensor:
-    """(K, H, W) bool, K <= 30 -> (H, W) int32 with bit k = bits[k]."""
-    out = torch.zeros(bits.shape[1:], dtype=torch.int32, device=bits.device)
-    for k, b in enumerate(bits):
-        out |= b.int() << k
-    return out
+def median_cost(left: np.ndarray, right: np.ndarray, num_disp: int) -> float:
+    """Median cost of left (x, y) vs right (x - d, y) over all pixels and disparities: the cost of a random match."""
+    return _lib().median_cost(left, right, *left.shape, num_disp, THREADS)
 
 
-def _popcount32_(x: torch.Tensor) -> torch.Tensor:
-    """Number of set bits of each (non-negative, < 2^30) int32. Overwrites x."""
-    x -= (x >> 1) & 0x55555555
-    x = (x & 0x33333333).add_((x >> 2).bitwise_and_(0x33333333))
-    x += x >> 4
-    x &= 0x0F0F0F0F
-    x *= 0x01010101
-    return x.bitwise_right_shift_(24)
+def region_costs(ref: np.ndarray, other: np.ndarray, corners: np.ndarray, area: np.ndarray, region: np.ndarray,
+                 num_disp: int, outside: float, scale: float = 2.0, ring: float = 0.25) -> np.ndarray:
+    """(R, D) cost of every region: ref (x, y) vs other (x - d, y), d = 0..D-1. ref, other (H, W): census codes.
 
-
-@torch.no_grad()
-def cost_volume(left: torch.Tensor, right: torch.Tensor, num_disp: int, radius: int = 2) -> torch.Tensor:
-    """(D, H, W) matching cost in [0, 1] of Left (x, y) vs Right (x - d, y) for d = 0..D-1.
-
-    The cost is the Hamming distance of the (2r+1)^2 census codes / number of bits.
-    Pixels whose match falls outside the Right image get the volume's median cost (no evidence either way).
+    Every triangle compares the bounding box around it, enlarged ``scale`` times: the pixels in the original box have
+    weight 1, the others ``ring``. The cost of a region is the mean of its triangles, weighted by their area.
+    The cost of a pixel is the Hamming distance of the codes / 24, in [0, 1], or ``outside`` if its match falls outside
+    the other image (the median cost: no evidence either way).
+    corners (T, 3, 2), area (T,), region (T,): of the triangles.
     """
-    gl, gr = _gray(left), _gray(right)
-    _, _, H, W = gl.shape
-    C = torch.empty(num_disp, H, W, device=left.device)
-    cl, cr = _census(gl, radius), _census(gr, radius)
-    nb = cl.shape[0]
-    packed = nb <= 30
-    if packed:  # one int32 per pixel, popcount by bit tricks
-        ql, qr = _pack_bits(cl), _pack_bits(cr)
-    for d in range(min(num_disp, W)):  # one disparity at a time: the working set stays in the CPU cache
-        if packed:
-            ham = _popcount32_(ql[:, d:] ^ qr[:, : W - d])
-        else:
-            ham = (cl[:, :, d:] ^ cr[:, :, : W - d]).sum(0)
-        C[d, :, d:] = ham.float().div_(nb)
-    outside = torch.arange(W, device=C.device)[None, None] < torch.arange(num_disp, device=C.device)[:, None, None]
-    outside = outside.expand(-1, H, -1)  # (D, H, W): match x - d falls left of the Right image
-    fill = C[:, ::7, ::7][~outside[:, ::7, ::7]].median()  # median of a subsample of the in-image costs
-    return C.masked_fill_(outside, fill)
+    R = int(region.max()) + 1
+    U = np.empty((R, num_disp), np.float32)
+    _lib().region_costs(ref, other, *ref.shape, corners.astype(np.float64), area, region, len(region), R, num_disp,
+                        scale, ring, outside, THREADS, U)
+    return U
 
 
-def _window_min_sorted(h: torch.Tensor, groups: list[tuple[int, int, int]]) -> torch.Tensor:
-    """g(d') = min_{|d - d'| <= delta} h(d) for rows sorted by delta: groups = [(start, end, delta)] contiguous
-    slices, computed once before the BP loop (no GPU->CPU sync, no gather/scatter per iteration)."""
-    out = h.clone()
-    for a, b, r in groups:
-        out[a:b] = -F.max_pool1d(-h[a:b, None], 2 * r + 1, stride=1, padding=r)[:, 0]
-    return out
+def mesh_bp(U: np.ndarray, edges: np.ndarray, weight: np.ndarray, delta: np.ndarray, tau: float, iters: int = 5,
+            damping: float = 0.5) -> np.ndarray:
+    """Min-sum loopy BP on the graph. Returns the belief (V, D): low = likely.
 
-
-def _truncated_linear_min(h: torch.Tensor, c: torch.Tensor, tau: float) -> torch.Tensor:
-    """m(d') = min_d h(d) + c * min(|d - d'|, tau)  for every row of h (M, D), c (M,)."""
-    D = h.shape[1]
-    k = torch.arange(D, device=h.device, dtype=h.dtype)
-    ck = c[:, None] * k[None]
-    fwd = torch.cummin(h - ck, 1).values + ck  # min over d <= d'
-    bwd = torch.flip(torch.cummin(torch.flip(h + ck, [1]), 1).values, [1]) - ck  # min over d >= d'
-    lin = torch.minimum(fwd, bwd)
-    return torch.minimum(lin, h.min(1, keepdim=True).values + c[:, None] * tau)
-
-
-@torch.no_grad()
-def mesh_bp(U: torch.Tensor, edges: torch.Tensor, w: torch.Tensor, lam: float, tau: float, iters: int = 30,
-            damping: float = 0.5, delta: torch.Tensor | None = None):
-    """Min-sum loopy BP on the graph. Returns (belief (V, D), integer labels (V,)).
-
-    delta: (E,) integer dead zone per edge (no penalty for |d_i - d_j| <= delta)."""
+    weight: (E,) lam * w_ij. delta: (E,) integer dead zone per edge (no penalty for |d_i - d_j| <= delta).
+    In every iteration, all nodes send a message to their neighbours at the same time:
+    m_ij(d') = min_d h(d) + weight_ij * min(max(|d - d'| - delta_ij, 0), tau), h = belief of i without m_ji."""
     V, D = U.shape
-    src = torch.cat([edges[:, 0], edges[:, 1]])  # directed messages src -> dst
-    dst = torch.cat([edges[:, 1], edges[:, 0]])
-    E = edges.shape[0]
-    rev = torch.cat([torch.arange(E, 2 * E), torch.arange(0, E)]).to(U.device)  # index of the opposite message
-    c = (lam * torch.cat([w, w])).to(U.dtype)
-    groups = None
-    if delta is not None:
-        # sort the directed messages by their dead zone once, so every delta is one contiguous slice
-        dz = torch.cat([delta, delta]).to(U.device)
-        order = torch.argsort(dz, stable=True)
-        inv = torch.empty_like(order)
-        inv[order] = torch.arange(len(order), device=U.device)
-        src, dst, c, dz = src[order], dst[order], c[order], dz[order]
-        rev = inv[rev[order]]
-        vals, counts = torch.unique_consecutive(dz, return_counts=True)
-        ends = torch.cumsum(counts, 0)
-        groups = [(int(e - n), int(e), int(r)) for r, n, e in zip(vals.tolist(), counts.tolist(), ends.tolist())
-                  if r > 0]
-    msg = torch.zeros(2 * E, D, device=U.device, dtype=U.dtype)
-    for _ in range(iters):
-        belief = U.index_add(0, dst, msg)
-        h = belief[src] - msg[rev]  # exclude what dst sent to src
-        if groups:
-            h = _window_min_sorted(h, groups)  # dead zone = min over the window, then the truncated-linear penalty
-        new = _truncated_linear_min(h, c, tau)
-        new = new - new.min(1, keepdim=True).values
-        msg = damping * msg + (1 - damping) * new
-    belief = U.index_add(0, dst, msg)
-    return belief, belief.argmin(1)
+    belief = np.empty((V, D), np.float32)
+    _lib().belief_propagation(U, edges, weight.astype(np.float32), delta, V, len(edges), D, tau, damping, iters,
+                              THREADS, belief)
+    return belief
 
 
-def subpixel(belief: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-    """Parabola fit through the belief at labels - 1, labels, labels + 1."""
-    D = belief.shape[1]
-    l = labels.clamp(1, D - 2)
-    b0 = belief.gather(1, (l - 1)[:, None])[:, 0]
-    b1 = belief.gather(1, l[:, None])[:, 0]
-    b2 = belief.gather(1, (l + 1)[:, None])[:, 0]
+def subpixel(belief: np.ndarray) -> np.ndarray:
+    """(V,) disparity with the lowest belief, refined with a parabola through it and its neighbours."""
+    D, v, label = belief.shape[1], np.arange(len(belief)), belief.argmin(1)
+    l = label.clip(1, D - 2)
+    b0, b1, b2 = belief[v, l - 1], belief[v, l], belief[v, l + 1]
     den = b0 - 2 * b1 + b2
-    off = torch.where(den > 1e-9, 0.5 * (b0 - b2) / den, torch.zeros_like(den)).clamp(-0.5, 0.5)
-    inner = (labels > 0) & (labels < D - 1)
-    return labels.to(belief.dtype) + torch.where(inner, off, torch.zeros_like(off))
+    ok = (den > 1e-9) & (label == l)
+    return label + np.where(ok, 0.5 * (b0 - b2) / np.where(ok, den, 1), 0).clip(-0.5, 0.5)

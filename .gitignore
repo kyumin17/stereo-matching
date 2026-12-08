@@ -4,3 +4,7 @@ results
 workspace
 canny_mesh.dll
 canny_mesh.*.so
+mesh_search.dll
+mesh_search.*.so
+region_stereo.dll
+region_stereo.*.so

@@ -11,7 +11,7 @@ Examples:
 
 1. Match Left -> Right on a mesh, and Right -> Left on a second mesh laid over the Right image (it sees the background
    hidden from the Left camera).
-   The mesh edges follow the image edges; every region (group of triangles) is a slanted plane, and the meshes are torn
+   The mesh edges follow the image edges; every region (group of triangles) has one disparity, and the meshes are torn
    at depth edges (region_stereo.py).
 2. Lift the vertices of each mesh to 3D and project them into the target camera.
 3. Every triangle keeps its 3 vertices and brings its piece of the image along, affinely deformed by where they land.
@@ -141,21 +141,22 @@ def main():
     p.add_argument("--views", type=int, nargs="+", default=[2, 3, 4], choices=range(7),
                    help="[Middlebury] views to synthesize")
     p.add_argument("--frames", type=int, nargs="+", default=[0], help="[NeuralPassthrough] frames of each sequence (0..29)")
-    p.add_argument("--area", type=float, default=300.0, help="size of a region (px); every region is one plane")
+    p.add_argument("--area", type=float, default=300.0, help="size of a region (px); every region has one disparity")
     p.add_argument("--canny", type=float, nargs=2, default=[50.0, 150.0], metavar=("LOW", "HIGH"),
                    help="thresholds of the edge detection; lower = more edges")
-    p.add_argument("--simplify", type=float, default=1.0, help="tolerance of the simplified edges (px)")
+    p.add_argument("--simplify", type=float, default=1.0,
+                   help="tolerance of the simplified edges (px of the reduced images, see --shrink)")
     p.add_argument("--weld", type=float, default=1.0,
                    help="neighbouring regions are connected if their disparities differ by less than this (px)")
-    p.add_argument("--refine-iters", type=int, default=50,
-                   help="iterations of the slanted plane refinement; 0 = one disparity per region")
+    p.add_argument("--shrink", type=int, default=2,
+                   help="match the images at 1 / this of their size (1 = original size); the colours always come from the "
+                        "original images")
     p.add_argument("--fill", nargs="?", choices=["none", "right", "near"], default="none", const="right",
                    help="cover the remaining holes with triangles across the tears, textured from the Right image "
                         "(right, = --fill alone) or from the image closer to the synthesized view (near); "
                         "none = leave them black")
     p.add_argument("--ndisp", type=int, default=None, help="disparity range 0..N-1 at the loaded size (default: calib ndisp)")
     p.add_argument("--max-side", type=int, default=None, help="resize the images")
-    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = p.parse_args()
 
     dirs = args.scene or list_scenes(args.root) + list_sequences(args.root)
@@ -170,9 +171,8 @@ def main():
         os.makedirs(out, exist_ok=True)
         t0 = time.perf_counter()
         ndisp = args.ndisp or int(np.ceil(scene["calib"]["ndisp"] * scene["scale"]))
-        meshes = match_stereo(scene["left"].to(args.device), scene["right"].to(args.device), ndisp=ndisp,
-                              area=args.area, canny=tuple(args.canny), simplify=args.simplify, weld=args.weld,
-                              refine_iters=args.refine_iters)
+        meshes = match_stereo(scene["left"], scene["right"], ndisp=ndisp, area=args.area, canny=tuple(args.canny),
+                              simplify=args.simplify, weld=args.weld, shrink=args.shrink)
         t_match = time.perf_counter() - t0
         renderer = make_renderer(scene, meshes)
         res = {}
@@ -189,7 +189,7 @@ def main():
             rows.append((scene["name"], name, res[name]))
         with open(os.path.join(out, "metrics.json"), "w") as f:
             json.dump(dict(args=vars(args), match_time=t_match, views=res), f, indent=2)
-        print(f"{scene['name']:{NAME_W}s} matched in {t_match:.1f}s  "
+        print(f"{scene['name']:{NAME_W}s} matched in {t_match * 1e3:.0f} ms  "
               + "  ".join(f"{k}: {m['psnr_cov']:.2f} dB" for k, m in res.items()), flush=True)
     if not rows:
         return

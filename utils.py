@@ -1,6 +1,13 @@
 from __future__ import annotations
 
+import ctypes
 import math
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import threading
 
 import numpy as np
 import torch
@@ -51,3 +58,29 @@ def gaussian_blur(img: torch.Tensor, sigma: float) -> torch.Tensor:
     out = F.conv2d(F.pad(img, (r, r, 0, 0), mode=mode), kx, groups=C)
     out = F.conv2d(F.pad(out, (0, 0, r, r), mode=mode), ky, groups=C)
     return out
+
+
+# ---------------- C++ ----------------
+_compiling = threading.Lock()
+
+
+def load_cpp(name: str) -> ctypes.CDLL:
+    """<name>.cpp of this folder as a shared library next to it, (re)compiled if missing or older than the source."""
+    base = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+    source, lib_path = base + ".cpp", base + (".dll" if os.name == "nt" else f".{sys.platform}.so")
+    with _compiling:
+        if not os.path.exists(lib_path) or os.path.getmtime(lib_path) < os.path.getmtime(source):
+            cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++")
+            if cxx is None:
+                raise RuntimeError(f"{name}.cpp needs a C++17 compiler: install g++ or clang++ (Windows: MinGW-w64), "
+                                   "or set CXX to its path")
+            tmp = f"{lib_path}.{os.getpid()}.tmp"  # so that processes started together do not load a half written file
+            flags = ["-static"] if os.name == "nt" else ["-fPIC", "-pthread"]  # Windows: no dependency on the MinGW DLLs
+            if platform.machine().lower() in ("amd64", "x86_64"):
+                flags.append("-mpopcnt")
+            res = subprocess.run([cxx, "-std=c++17", "-O3", "-shared", *flags, source, "-o", tmp],
+                                 capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError(f"could not compile {source} with {cxx}:\n{res.stderr}")
+            os.replace(tmp, lib_path)
+    return ctypes.CDLL(lib_path)

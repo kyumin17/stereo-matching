@@ -1,33 +1,22 @@
-"""Exhaustive disparity search for the control points of a mesh (rectified stereo).
+"""Matching cost and discrete disparity search on a graph (rectified stereo).
 
-Instead of descending the photometric loss from a starting point (which gets stuck in local minima),
-every control point evaluates every integer disparity 0..D-1, and neighbouring points are coupled by a
-truncated smoothness term. The resulting MRF on the mesh graph is solved with min-sum loopy belief
-propagation:
+Every node (a region of the mesh, see region_stereo.py) evaluates every integer disparity 0..D-1, and neighbouring
+nodes are coupled by a truncated smoothness term. The resulting MRF is solved with min-sum loopy belief propagation:
 
     E(d) = sum_v U_v(d_v) + sum_(i,j) lam * w_ij * min(max(|d_i - d_j| - delta_ij, 0), tau)
 
-delta_ij = slope * |src_i - src_j| is a dead zone: neighbours on a slanted plane legitimately differ by up
-to slope px of disparity per px of distance, and are not penalized for it (a plain truncated-linear term
-flattens slanted floors / tables).
+delta_ij is a dead zone, proportional to the distance of the nodes: neighbours on a slanted plane legitimately differ
+in disparity, and are not penalized for it (a plain truncated-linear term flattens slanted floors / tables).
 
-1. cost_volume:  C(d, y, x) = matching cost of Left (x, y) <-> Right (x - d, y)   (census)
-2. vertex_unary: U_v(d) = barycentric-weighted mean of C(d, .) over the triangles around v
-                 (fronto-parallel approximation inside each triangle; refine_census fixes the slant
-                 afterwards)
-3. mesh_bp:      min-sum BP; a truncated-linear message is computed in O(D) with two cummin passes
-4. sub-pixel:    parabola through the belief around its minimum
+1. cost_volume: C(d, y, x) = matching cost of Left (x, y) <-> Right (x - d, y)   (census)
+2. mesh_bp:     min-sum BP; a truncated-linear message is computed in O(D) with two cummin passes
+3. subpixel:    parabola through the belief around its minimum
 """
 
 from __future__ import annotations
 
-import math
-import warnings
-
 import torch
 import torch.nn.functional as F
-
-from piecewise_affine import _barycentric, rasterize_triangles
 
 
 def _gray(img: torch.Tensor) -> torch.Tensor:
@@ -46,18 +35,21 @@ def _census(g: torch.Tensor, r: int) -> torch.Tensor:
 
 
 def _pack_bits(bits: torch.Tensor) -> torch.Tensor:
-    """(K, H, W) bool, K <= 62 -> (H, W) int64 with bit k = bits[k]."""
-    w = (torch.ones(bits.shape[0], dtype=torch.int64, device=bits.device) << torch.arange(
-        bits.shape[0], device=bits.device))
-    return (bits.long() * w[:, None, None]).sum(0)
+    """(K, H, W) bool, K <= 30 -> (H, W) int32 with bit k = bits[k]."""
+    out = torch.zeros(bits.shape[1:], dtype=torch.int32, device=bits.device)
+    for k, b in enumerate(bits):
+        out |= b.int() << k
+    return out
 
 
-def _popcount64(x: torch.Tensor) -> torch.Tensor:
-    """Number of set bits of each (non-negative, < 2^62) int64."""
-    x = x - ((x >> 1) & 0x5555555555555555)
-    x = (x & 0x3333333333333333) + ((x >> 2) & 0x3333333333333333)
-    x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0F
-    return (x * 0x0101010101010101) >> 56 & 0xFF
+def _popcount32_(x: torch.Tensor) -> torch.Tensor:
+    """Number of set bits of each (non-negative, < 2^30) int32. Overwrites x."""
+    x -= (x >> 1) & 0x55555555
+    x = (x & 0x33333333).add_((x >> 2).bitwise_and_(0x33333333))
+    x += x >> 4
+    x &= 0x0F0F0F0F
+    x *= 0x01010101
+    return x.bitwise_right_shift_(24)
 
 
 @torch.no_grad()
@@ -72,42 +64,19 @@ def cost_volume(left: torch.Tensor, right: torch.Tensor, num_disp: int, radius: 
     C = torch.empty(num_disp, H, W, device=left.device)
     cl, cr = _census(gl, radius), _census(gr, radius)
     nb = cl.shape[0]
-    if nb <= 62:  # pack the bits into one int64 per pixel: all disparities at once, popcount by bit tricks
-        ql, qr = _pack_bits(cl), _pack_bits(cr)  # (H, W) int64
-        qr_pad = torch.cat([qr.new_zeros(H, num_disp - 1), qr], 1)  # (H, W + D - 1), Right shifted by d
-        shifted = qr_pad.unfold(1, W, 1).flip(1).permute(1, 0, 2)  # (D, H, W): shifted[d, y, x] = qr[y, x - d]
-        C.copy_(_popcount64(ql[None] ^ shifted).float() / nb)
-    else:
-        for d in range(num_disp):
-            C[d, :, d:] = (cl[:, :, d:] ^ cr[:, :, : W - d]).sum(0).float() / nb
+    packed = nb <= 30
+    if packed:  # one int32 per pixel, popcount by bit tricks
+        ql, qr = _pack_bits(cl), _pack_bits(cr)
+    for d in range(min(num_disp, W)):  # one disparity at a time: the working set stays in the CPU cache
+        if packed:
+            ham = _popcount32_(ql[:, d:] ^ qr[:, : W - d])
+        else:
+            ham = (cl[:, :, d:] ^ cr[:, :, : W - d]).sum(0)
+        C[d, :, d:] = ham.float().div_(nb)
     outside = torch.arange(W, device=C.device)[None, None] < torch.arange(num_disp, device=C.device)[:, None, None]
     outside = outside.expand(-1, H, -1)  # (D, H, W): match x - d falls left of the Right image
     fill = C[:, ::7, ::7][~outside[:, ::7, ::7]].median()  # median of a subsample of the in-image costs
     return C.masked_fill_(outside, fill)
-
-
-@torch.no_grad()
-def vertex_unary(C: torch.Tensor, src: torch.Tensor, tris: torch.Tensor) -> torch.Tensor:
-    """(V, D) barycentric-weighted mean cost of each vertex's one-ring pixels at each disparity."""
-    D, H, W = C.shape
-    V = src.shape[0]
-    tri = rasterize_triangles(src, tris, H, W)  # (H*W,)
-    pix_ids = (tri >= 0).nonzero().flatten()
-    ys, xs = pix_ids // W, pix_ids % W
-    pix = torch.stack([xs, ys], -1).to(src.dtype)
-    vid = tris[tri[pix_ids]]  # (P, 3)
-    s = src[vid]
-    lam, _ = _barycentric(pix, s[:, 0], s[:, 1], s[:, 2])
-    lam = lam.clamp(min=0)
-    A = torch.sparse_coo_tensor(
-        torch.stack([vid.flatten(), torch.arange(len(pix_ids), device=src.device).repeat_interleave(3)]),
-        lam.flatten().float(), (V, len(pix_ids)), check_invariants=False).coalesce()
-    Cp = C.reshape(D, -1)[:, pix_ids].T.contiguous()  # (P, D)
-    U = torch.sparse.mm(A, Cp)
-    wsum = torch.sparse.sum(A, 1).to_dense()
-    U = U / wsum.clamp(min=1e-6)[:, None]
-    U[wsum < 1e-6] = U[wsum >= 1e-6].mean()  # vertices without pixels (degenerate triangles): uninformative
-    return U
 
 
 def _window_min_sorted(h: torch.Tensor, groups: list[tuple[int, int, int]]) -> torch.Tensor:
@@ -133,7 +102,7 @@ def _truncated_linear_min(h: torch.Tensor, c: torch.Tensor, tau: float) -> torch
 @torch.no_grad()
 def mesh_bp(U: torch.Tensor, edges: torch.Tensor, w: torch.Tensor, lam: float, tau: float, iters: int = 30,
             damping: float = 0.5, delta: torch.Tensor | None = None):
-    """Min-sum loopy BP on the mesh graph. Returns (belief (V, D), integer labels (V,)).
+    """Min-sum loopy BP on the graph. Returns (belief (V, D), integer labels (V,)).
 
     delta: (E,) integer dead zone per edge (no penalty for |d_i - d_j| <= delta)."""
     V, D = U.shape
@@ -179,139 +148,3 @@ def subpixel(belief: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
     off = torch.where(den > 1e-9, 0.5 * (b0 - b2) / den, torch.zeros_like(den)).clamp(-0.5, 0.5)
     inner = (labels > 0) & (labels < D - 1)
     return labels.to(belief.dtype) + torch.where(inner, off, torch.zeros_like(off))
-
-
-@torch.no_grad()
-def search_disparity(left: torch.Tensor, right: torch.Tensor, src: torch.Tensor, tris: torch.Tensor,
-                     edges: torch.Tensor, edge_w: torch.Tensor | None = None, num_disp: int | None = None,
-                     radius: int = 2, lam: float = 0.05, tau: float = 2.0,
-                     iters: int = 30, slope: float = 0.0) -> tuple[torch.Tensor, dict]:
-    """Disparity (V,) of every control point by exhaustive search + BP on the mesh. dst = (x - d, y)."""
-    _, _, H, W = left.shape
-    D = num_disp or int(math.ceil(W / 4 / 16) * 16)
-    C = cost_volume(left, right, D, radius)
-    U = vertex_unary(C, src, tris)
-    w = torch.ones(edges.shape[0], device=U.device) if edge_w is None else edge_w.to(U.device)
-    delta = None
-    if slope > 0:
-        elen = (src[edges[:, 0]] - src[edges[:, 1]]).norm(dim=-1)
-        delta = (slope * elen).round().long()
-    belief, labels = mesh_bp(U, edges, w, lam, tau, iters, delta=delta)
-    d = subpixel(belief, labels)
-    wta = U.argmin(1)
-    info = dict(num_disp=D, changed_by_bp=float((labels != wta).float().mean()))
-    return d, info
-
-
-def _pixel_barycentrics(src: torch.Tensor, tris: torch.Tensor, H: int, W: int):
-    """Pixels covered by the src mesh: (pix_ids (P,), vertex ids (P, 3), barycentric weights (P, 3))."""
-    tri = rasterize_triangles(src, tris, H, W)
-    pix_ids = (tri >= 0).nonzero().flatten()
-    pix = torch.stack([pix_ids % W, pix_ids // W], -1).to(src.dtype)
-    vid = tris[tri[pix_ids]]
-    s = src[vid]
-    lam, _ = _barycentric(pix, s[:, 0], s[:, 1], s[:, 2])
-    return pix_ids, vid, lam.clamp(min=0)
-
-
-def _triangle_gradient_op(src: torch.Tensor, tris: torch.Tensor) -> torch.Tensor:
-    """(T, 2, 2) M^-1 with M = [e1; e2] (edge vectors as rows): grad d of the triangle's plane = M^-1 [d1 - d0, d2 - d0]."""
-    p = src[tris]
-    M = torch.stack([p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]], 1)  # (T, 2, 2)
-    det = M[:, 0, 0] * M[:, 1, 1] - M[:, 0, 1] * M[:, 1, 0]
-    det = torch.where(det >= 0, det.clamp(min=1.0), det.clamp(max=-1.0))
-    inv = torch.stack([torch.stack([M[:, 1, 1], -M[:, 0, 1]], -1),
-                       torch.stack([-M[:, 1, 0], M[:, 0, 0]], -1)], 1) / det[:, None, None]
-    return inv
-
-
-@torch.no_grad()
-def refine_census(left: torch.Tensor, right: torch.Tensor, src: torch.Tensor, tris: torch.Tensor,
-                  d_init: torch.Tensor, num_disp: int | None = None, radius: int = 2, agg: int = 1,
-                  iters: int = 300, lr: float = 0.1, w_smooth: float = 0.1, eps: float = 0.01,
-                  edge_k: float = 1.0, edge_min: float = 0.1, verbose: bool = True) -> tuple[torch.Tensor, dict]:
-    """Continuous refinement of the vertex disparities d (V,) on the census cost volume (same criterion as the
-    exhaustive search, instead of the photometric loss).
-
-    data   = mean over covered pixels of C(d(x, y), y, x), d(x, y) = barycentric interpolation of the vertex d
-             (a slanted plane per triangle), C linearly interpolated between integer disparities -> differentiable
-    smooth = mean over triangle pairs sharing an edge of w * charbonnier(|grad d_s - grad d_t|, eps)
-             (second order: zero for one plane, so slanted surfaces are free; robust, and edge-aware w lets
-             the surface bend at image edges)
-    agg:   box filter radius applied to C over (x, y) first (smoother, less noisy data term; 0 = off).
-    The cost slope only reaches +-1 px, so this polishes a good start (search) rather than finding one.
-    Returns (d (V,), info{data_before, data_after, ...}).
-    """
-    from piecewise_affine import segment_colour_jump, triangle_adjacency
-
-    warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta")
-    _, _, H, W = left.shape
-    D = num_disp or int(math.ceil(W / 4 / 16) * 16)
-    with torch.no_grad():
-        C = cost_volume(left, right, D, radius)
-        if agg > 0:
-            k = 2 * agg + 1
-            C = F.avg_pool2d(F.pad(C[None], (agg, agg, agg, agg), mode="replicate"), k, stride=1)[0]
-        pix_ids, vid, lam = _pixel_barycentrics(src, tris, H, W)
-        Cp = C.reshape(D, -1)[:, pix_ids].T.contiguous()  # (P, D)
-        P, V, T = len(pix_ids), src.shape[0], tris.shape[0]
-        rows = torch.arange(P, device=src.device)
-        dev = src.device
-        # every linear map of d is a fixed sparse matrix (much cheaper backward than indexing)
-        A = torch.sparse_coo_tensor(torch.stack([rows.repeat_interleave(3), vid.flatten()]), lam.flatten().float(),
-                                    (P, V), check_invariants=False).coalesce().to_sparse_csr()  # d -> pixel d
-        Minv = _triangle_gradient_op(src, tris)  # grad_k = Minv[k, 0] (d1 - d0) + Minv[k, 1] (d2 - d0)
-        coef = torch.stack([-(Minv[:, :, 0] + Minv[:, :, 1]), Minv[:, :, 0], Minv[:, :, 1]], -1)  # (T, 2, 3)
-        g_rows = (torch.arange(T, device=dev)[:, None, None] * 2 + torch.arange(2, device=dev)[None, :, None])
-        Gm = torch.sparse_coo_tensor(torch.stack([g_rows.expand(T, 2, 3).flatten(),
-                                                  tris[:, None, :].expand(T, 2, 3).flatten()]),
-                                     coef.flatten().float(), (2 * T, V), check_invariants=False).coalesce()
-        adj = triangle_adjacency(tris)
-        Q = adj.shape[0]
-        q = torch.arange(Q, device=dev)
-        S_idx = torch.stack([torch.cat([2 * q, 2 * q + 1, 2 * q, 2 * q + 1]),
-                             torch.cat([2 * adj[:, 0], 2 * adj[:, 0] + 1, 2 * adj[:, 1], 2 * adj[:, 1] + 1])])
-        S_val = torch.cat([torch.ones(2 * Q, device=dev), -torch.ones(2 * Q, device=dev)])
-        S = torch.sparse_coo_tensor(S_idx, S_val, (2 * Q, 2 * T), check_invariants=False).coalesce()
-        B = torch.sparse.mm(S, Gm).coalesce().to_sparse_csr()  # d -> (grad_s - grad_t) per triangle pair
-        c = src[tris].mean(1)
-        ja = segment_colour_jump(left, c[adj[:, 0]], c[adj[:, 1]])
-        w = torch.exp(-ja / (edge_k * ja.median().clamp(min=1e-3))).clamp(min=edge_min) if edge_k > 0 \
-            else torch.ones_like(ja)
-
-        At, Bt = A.t().to_sparse_csr(), B.t().to_sparse_csr()
-
-    # energy and its gradient written out by hand (no autograd: the loop is a few sparse mat-vecs)
-    def energy(d, grad: bool):
-        dp = (A @ d[:, None])[:, 0]
-        inside = (dp >= 0) & (dp <= D - 1 - 1e-4)
-        dp = dp.clamp(0, D - 1 - 1e-4)
-        d0 = dp.floor().long()
-        a = dp - d0
-        c0, c1 = Cp[rows, d0], Cp[rows, d0 + 1]
-        ld = ((1 - a) * c0 + a * c1).mean()
-        diff = (B @ d[:, None]).view(-1, 2)
-        r = torch.sqrt(diff.pow(2).sum(-1) + eps * eps)
-        ls = (w * (r - eps)).mean()
-        if not grad:
-            return ld, ls, None
-        g_pix = (c1 - c0) * inside / P
-        g_diff = (w / r)[:, None] * diff / diff.shape[0]
-        g = (At @ g_pix[:, None])[:, 0] + w_smooth * (Bt @ g_diff.reshape(-1, 1))[:, 0]
-        return ld, ls, g
-
-    d = d_init.detach().clone().float()
-    opt = torch.optim.Adam([d], lr=lr, fused=d.is_cuda)
-    data0, smooth0, _ = (x.item() if x is not None else None for x in energy(d, False))
-    for it in range(iters):
-        _, _, d.grad = energy(d, True)
-        opt.step()
-        d.clamp_(0, D - 1)
-    data1, smooth1, _ = (x.item() if x is not None else None for x in energy(d, False))
-    moved = (d - d_init).abs()
-    info = dict(num_disp=D, data_before=data0, data_after=data1, smooth_before=smooth0, smooth_after=smooth1,
-                mean_move=moved.mean().item(), max_move=moved.max().item())
-    if verbose:
-        print(f"census refinement: data {data0:.4f} -> {data1:.4f}, smooth {smooth0:.4f} -> {smooth1:.4f}, "
-              f"vertex d moved {info['mean_move']:.2f}px on average (max {info['max_move']:.1f})")
-    return d, info

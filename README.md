@@ -8,6 +8,8 @@ Stereo 이미지 한 쌍을 삼각형 메시로 매칭하고, 3D로 올린 뒤 �
 pip install -r requirements.txt
 ```
 
+C++ 컴파일러(`g++` 또는 `clang++`, Windows는 MinGW-w64)도 필요합니다. `canny_mesh.cpp`는 처음 실행할 때 자동으로 컴파일됩니다. 컴파일러가 PATH에 없으면 환경 변수 `CXX`에 경로를 지정하세요.
+
 ## 데이터 다운로드
 
 ```bash
@@ -24,26 +26,26 @@ python neural_passthrough.py download     # NeuralPassthrough, 약 2GB
 
 ```bash
 # Middlebury 한 장면
-python eval_views.py --scene data/middlebury/scenes2005/HalfSize/Art --out results/art --mesh slic --fill near
+python eval_views.py --scene data/middlebury/scenes2005/HalfSize/Art --out results/art --fill near
 
 # NeuralPassthrough 영상 하나 (기본은 첫 프레임)
-python eval_views.py --scene data/neural_passthrough/synthetic/dancestudio/seed000 --out results/npt --mesh slic --fill near
+python eval_views.py --scene data/neural_passthrough/synthetic/dancestudio/seed000 --out results/npt --fill near
 
 # 폴더 아래 전체
-python eval_views.py --root data/neural_passthrough --out results/npt_all --mesh slic --fill near
+python eval_views.py --root data/neural_passthrough --out results/npt_all --fill near
 ```
 
-매칭부터 합성, 평가까지 한 번에 실행됩니다. GPU(CUDA)가 있으면 자동으로 사용합니다.
+매칭부터 합성, 평가까지 한 번에 실행됩니다. 매칭은 CUDA GPU가 있으면 자동으로 사용하고, 렌더링은 OpenGL 3.3을 지원하는 GPU(내장 GPU 포함)에서 합니다.
 
 ### 주요 옵션
 
 | 옵션 | 기본값 | 설명 |
 |---|---|---|
-| `--mesh` | `grid` | `slic`: 슈퍼픽셀 메시 (물체 경계에서 끊어짐), `grid`: 격자 메시 |
 | `--fill` | `none` | 남은 구멍 처리. `near`: 시점에 가까운 이미지로 채움, `right`: 우측 이미지로 채움, `none`: 검은색 |
 | `--views` | `2 3 4` | [Middlebury] 합성할 시점 |
 | `--frames` | `0` | [NeuralPassthrough] 사용할 프레임 (0~29) |
-| `--n-segments` | `3000` | [slic] 슈퍼픽셀 개수 |
+| `--area` | `300` | 영역 하나의 크기(픽셀). 영역마다 평면 하나를 구함 |
+| `--canny` | `50 150` | Canny 경계 검출 기준값. 낮출수록 경계가 많아짐 |
 | `--max-side` | 원본 크기 | 긴 변을 이 크기로 줄여서 실행 (빠른 확인용) |
 
 전체 옵션은 `python eval_views.py --help`로 볼 수 있습니다.

@@ -10,7 +10,7 @@
 - 합성된 영역: 검은 영역을 뺀 픽셀만 계산합니다.
 
 ```bash
-python eval_views.py --scene data/neural_passthrough/synthetic/dancestudio/seed004 --out results/npt --mesh slic --fill near
+python eval_views.py --scene data/neural_passthrough/synthetic/dancestudio/seed004 --out results/npt --fill near
 ```
 
 데이터: [NeuralPassthrough](https://github.com/facebookresearch/NeuralPassthrough) (Xiao et al., SIGGRAPH 2022)

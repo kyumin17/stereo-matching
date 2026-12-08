@@ -1,7 +1,6 @@
 torch>=2.0
-opencv-python>=4.5
 numpy>=1.23
 Pillow>=9.0
-scipy>=1.10
-scikit-image>=0.22   # --mesh slic
-triangle>=20230923   # --mesh slic (constrained Delaunay)
+opencv-python>=4.5   # Canny edges
+triangle>=20230923   # constrained Delaunay
+moderngl>=5.8        # OpenGL rendering

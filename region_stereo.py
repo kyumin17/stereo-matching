@@ -1,11 +1,11 @@
-"""Stereo matching on a superpixel mesh that can tear at depth edges.
+"""Stereo matching on a triangle mesh that can tear at depth edges.
 
-The grid mesh of mesh_search.py has one disparity per vertex, so foreground and background are always connected by
-stretched triangles. Here the unknown is one disparity per superpixel region, and the mesh is connected afterwards:
+With one disparity per mesh vertex, foreground and background would always be connected by stretched triangles. Here the
+unknown is one disparity per region (a group of triangles), and the mesh is connected afterwards:
 
-1. slic_mesh.build_slic_mesh: triangles that never cross a superpixel boundary, each with its region
+1. canny_mesh.build_canny_mesh: triangles that never cross an image edge, each with its region
 2. search_regions: E(d) = sum_r U_r(d_r) + sum_(r,s) lam * w_rs * min(max(|d_r - d_s| - delta_rs, 0), tau), solved
-   with the same belief propagation as the grid. U_r(d) = mean census cost over the pixels of region r (the costs of
+   with belief propagation (mesh_search.py). U_r(d) = mean census cost over the pixels of region r (the costs of
    two regions never mix), w_rs = colour similarity * length of the common boundary
 3. refine_planes: every region becomes a slanted plane d(x, y) = c + a (x - cx) + b (y - cy), polished on the same
    census cost, with a truncated penalty on the step between two planes along their common boundary
@@ -20,9 +20,9 @@ from typing import NamedTuple
 import torch
 import torch.nn.functional as F
 
+from canny_mesh import build_canny_mesh
 from mesh_search import cost_volume, mesh_bp, subpixel
 from piecewise_affine import rasterize_triangles
-from slic_mesh import build_slic_mesh
 
 
 class Mesh(NamedTuple):
@@ -32,7 +32,7 @@ class Mesh(NamedTuple):
     src: torch.Tensor  # (V, 2) vertex positions; the copies of a torn vertex have the same position
     tris: torch.Tensor  # (T, 3)
     d: torch.Tensor  # (V,)
-    gaps: torch.Tensor | None = None  # (G, 3) triangles across the tears: no area in src, they open up in other views
+    gaps: torch.Tensor  # (G, 3) triangles across the tears: no area in src, they open up in other views
 
 
 def region_edges(tris: torch.Tensor, region: torch.Tensor, src: torch.Tensor):
@@ -103,7 +103,7 @@ def build_regions(ref: torch.Tensor, src: torch.Tensor, tris: torch.Tensor, regi
 def search_regions(C: torch.Tensor, rg: Regions, lam: float = 0.2, tau: float = 2.0, slope: float = 0.2,
                    iters: int = 30) -> torch.Tensor:
     """(R,) disparity of every region from the cost volume C (D, H, W).
-    lam, tau, slope: as in mesh_search (slope * centre distance is free)."""
+    lam, tau, slope: as in mesh_search (delta = slope * centre distance)."""
     D, R = C.shape[0], len(rg.n)
     C = C.reshape(D, -1)
     U = torch.zeros(D, R, device=C.device)
@@ -134,7 +134,7 @@ def fit_slopes(d: torch.Tensor, rg: Regions, max_slope: float = 0.8) -> torch.Te
 
 
 @torch.no_grad()
-def refine_planes(C: torch.Tensor, rg: Regions, d: torch.Tensor, iters: int = 200, lr: float = 0.1,
+def refine_planes(C: torch.Tensor, rg: Regions, d: torch.Tensor, iters: int = 50, lr: float = 0.1,
                   seam: float = 0.1, tau: float = 2.0, max_slope: float = 0.8, agg: int = 1) -> torch.Tensor:
     """Slanted plane (c, a, b) of every region (R, 3), starting from its disparity d: d(p) = c + (a, b) . (p - centre).
 
@@ -219,12 +219,10 @@ def weld_mesh(src: torch.Tensor, tris: torch.Tensor, region: torch.Tensor, corne
     return Mesh(src[vs[new]], tris2, d, gaps)
 
 
-def match_superpixels(ref: torch.Tensor, other: torch.Tensor, ndisp: int, n_segments: int = 3000,
-                      compactness: float = 10.0, simplify: float = 1.0, weld: float = 1.0, refine_iters: int = 200,
-                      seam: float = 0.1) -> Mesh:
-    """Superpixel mesh on ``ref``, matched to ``other``: ref (x, y) <-> other (x - d, y).
-    refine_iters = 0: no slanted planes, one disparity per superpixel."""
-    src, tris, _, _, region = build_slic_mesh(ref, n_segments, compactness, simplify, with_regions=True)
+def match_mesh(ref: torch.Tensor, other: torch.Tensor, ndisp: int, area: float, canny: tuple[float, float],
+               simplify: float, weld: float, refine_iters: int, seam: float) -> Mesh:
+    """Mesh on ``ref``, matched to ``other``: ref (x, y) <-> other (x - d, y)."""
+    src, tris, region = build_canny_mesh(ref, area, *canny, simplify)
     src, tris, region = src.to(ref.device), tris.to(ref.device), region.to(ref.device)
     rg = build_regions(ref, src, tris, region)
     C = cost_volume(ref, other, ndisp)
@@ -236,3 +234,14 @@ def match_superpixels(ref: torch.Tensor, other: torch.Tensor, ndisp: int, n_segm
     else:
         corner_d = d[region][:, None].expand(-1, 3)
     return weld_mesh(src, tris, region, corner_d, weld)
+
+
+def match_stereo(left: torch.Tensor, right: torch.Tensor, ndisp: int, area: float = 300.0,
+                 canny: tuple[float, float] = (50.0, 150.0), simplify: float = 1.0, weld: float = 1.0,
+                 refine_iters: int = 50, seam: float = 0.1) -> tuple[Mesh, Mesh]:
+    """(Left mesh, Right mesh). The Right image is matched mirrored, so that its matches are at x - d as well.
+    refine_iters = 0: no slanted planes, one disparity per region."""
+    args = (ndisp, area, canny, simplify, weld, refine_iters, seam)
+    mesh_l = match_mesh(left, right, *args)
+    mesh_r = match_mesh(right.flip(-1), left.flip(-1), *args)
+    return mesh_l, mesh_r._replace(src=torch.stack([left.shape[-1] - 1 - mesh_r.src[:, 0], mesh_r.src[:, 1]], -1))

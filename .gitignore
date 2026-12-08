@@ -2,3 +2,5 @@ __pycache__
 data
 results
 workspace
+canny_mesh.dll
+canny_mesh.*.so

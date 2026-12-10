@@ -154,8 +154,8 @@ struct Builder {
 
     void draw(int pa, int pb) {
         const int xa = pa % P, ya = pa / P, xb = pb % P, yb = pb / P;
-        for (int f = 0; f <= 8; f++)
-            mark[(int)std::lround(ya + (yb - ya) * f / 8.0) * P + (int)std::lround(xa + (xb - xa) * f / 8.0)] = 1;
+        for (int f = 0; f <= 8; f++)  // rounded
+            mark[(8 * ya + (yb - ya) * f + 4) / 8 * P + (8 * xa + (xb - xa) * f + 4) / 8] = 1;
     }
 
     // Hexagonal grid in the empty parts, at least 0.6 * spacing away from every segment

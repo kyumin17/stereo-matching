@@ -37,11 +37,11 @@ import time
 import numpy as np
 import torch
 
-from gl_render import FILL, LEFT, NONE, RIGHT, MeshRenderer
+from gl_render import FILL, LEFT, NONE, RIGHT, MeshRenderer, wait
 from middlebury import list_scenes, load_multiview_scene, multiview_camera
 from neural_passthrough import is_sequence, list_sequences, load_frame
 from region_stereo import match_stereo
-from utils import gaussian_blur, save_image
+from utils import gaussian_blur, save_image, to_bytes
 
 
 NAME_W = 30  # width of the scene column
@@ -66,27 +66,36 @@ def scene_cameras(scene: dict, target: dict) -> list:
     return [(scaled_intrinsics(K, sx, sy), torch.as_tensor(c, dtype=torch.float64)) for K, c in cams]
 
 
-def make_renderer(scene: dict, meshes: tuple) -> MeshRenderer:
-    """The images and meshes of a scene on the GPU, for ``synthesize``."""
+def make_renderer(scene: dict, images: tuple, meshes: tuple, cut: float = 2.0) -> MeshRenderer:
+    """The images ((H, W, 3) uint8) and meshes of a scene on the GPU, for ``draw_view`` and ``synthesize``.
+    cut: see MeshRenderer."""
     cams = scene_cameras(scene, scene["targets"][0])[:2]
-    return MeshRenderer((scene["left"], scene["right"]), meshes, cams, scene["calib"]["baseline"],
-                        scene["calib"]["doffs"] * scene["scale"])
+    return MeshRenderer(images, meshes, cams, scene["calib"]["baseline"],
+                        scene["calib"]["doffs"] * scene["scale"], cut)
 
 
-def synthesize(renderer: MeshRenderer, scene: dict, target: dict, fill: str = "none"):
-    """View of ``target`` = dict(K (3, 3) at the original resolution, centre (3,) in mm, Left camera frame). The
+def draw_view(renderer: MeshRenderer, scene: dict, target: dict, fill: str = "none") -> None:
+    """Draw the view of ``target`` = dict(K (3, 3) at the original resolution, centre (3,) in mm, Left camera frame). The
     cameras are parallel (no rotation), the centre can be anywhere, not only on the baseline.
 
     fill: what to do with the pixels that neither mesh covers: "none" = black; "right" = the gap triangles of the
           main mesh with their texture from Right (from Left where they leave the Right image); "near" = the same,
           but starting with the image whose camera is closer to the target.
-    Returns (image, from_left, from_right, filled, outside), bool masks (H, W). The first three are disjoint.
-    outside: pixels that look past the border of both input images (not even a stretched triangle gets there).
     """
     (_, c_l), (_, c_r), (K, c) = scene_cameras(scene, target)
     dist_l, dist_r = (c - c_l).norm(), (c - c_r).norm()
     fill_images = {"none": [], "right": [1, 0], "near": [0, 1] if dist_l < dist_r else [1, 0]}[fill]
-    image, source = renderer.render(K, c, int(dist_r < dist_l), fill_images)
+    renderer.draw(K, c, int(dist_r < dist_l), fill_images)
+
+
+def synthesize(renderer: MeshRenderer, scene: dict, target: dict, fill: str = "none"):
+    """``draw_view``, copied back from the GPU.
+
+    Returns (image, from_left, from_right, filled, outside), bool masks (H, W). The first three are disjoint.
+    outside: pixels that look past the border of both input images (not even a stretched triangle gets there).
+    """
+    draw_view(renderer, scene, target, fill)
+    image, source = renderer.read()
     return image, source == LEFT, source == RIGHT, source == FILL, source == NONE
 
 
@@ -141,16 +150,35 @@ def main():
     p.add_argument("--views", type=int, nargs="+", default=[2, 3, 4], choices=range(7),
                    help="[Middlebury] views to synthesize")
     p.add_argument("--frames", type=int, nargs="+", default=[0], help="[NeuralPassthrough] frames of each sequence (0..29)")
+    p.add_argument("--move", choices=["region", "point", "split"], default="region",
+                   help="what gets a disparity: region = groups of triangles, the mesh tears between them; point = the "
+                        "mesh vertices, the triangles around them are stretched, and the mesh tears only at large depth "
+                        "jumps (--tear); split = like point, but the vertices on image edges are split before the matching "
+                        "and only compare their own side (joined again within --weld)")
+    p.add_argument("--window", type=float, default=32.0,
+                   help="[--move point, split] side of the square compared around a vertex (px)")
+    p.add_argument("--tear", type=float, default=8.0,
+                   help="[--move point] tear the mesh along an image edge if the background is this far behind the object "
+                        "(px of disparity; 0 = never)")
+    p.add_argument("--link", type=float, default=0.1,
+                   help="[--move split] how strongly the sides of an image edge are kept at the same disparity "
+                        "(0 = independent)")
     p.add_argument("--area", type=float, default=300.0, help="size of a region (px); every region has one disparity")
     p.add_argument("--canny", type=float, nargs=2, default=[50.0, 150.0], metavar=("LOW", "HIGH"),
                    help="thresholds of the edge detection; lower = more edges")
     p.add_argument("--simplify", type=float, default=1.0,
                    help="tolerance of the simplified edges (px of the reduced images, see --shrink)")
     p.add_argument("--weld", type=float, default=1.0,
-                   help="neighbouring regions are connected if their disparities differ by less than this (px)")
-    p.add_argument("--shrink", type=int, default=2,
+                   help="[--move region, split] neighbouring regions, or the two sides of an image edge, are connected if "
+                        "their disparities differ by less than this (px)")
+    p.add_argument("--shrink", type=int, default=3,
                    help="match the images at 1 / this of their size (1 = original size); the colours always come from the "
                         "original images")
+    p.add_argument("--no-check", action="store_true",
+                   help="do not correct the regions where the matches of the two images disagree")
+    p.add_argument("--cut", type=float, default=2.0,
+                   help="width (px) of the background next to a tear that is replaced by the other image if possible: it "
+                        "often contains a seam of the object (0 = off)")
     p.add_argument("--fill", nargs="?", choices=["none", "right", "near"], default="none", const="right",
                    help="cover the remaining holes with triangles across the tears, textured from the Right image "
                         "(right, = --fill alone) or from the image closer to the synthesized view (near); "
@@ -169,12 +197,19 @@ def main():
             continue
         out = os.path.join(args.out, scene["name"])
         os.makedirs(out, exist_ok=True)
+        images = to_bytes(scene["left"]), to_bytes(scene["right"])  # what a camera delivers
         t0 = time.perf_counter()
         ndisp = args.ndisp or int(np.ceil(scene["calib"]["ndisp"] * scene["scale"]))
-        meshes = match_stereo(scene["left"], scene["right"], ndisp=ndisp, area=args.area, canny=tuple(args.canny),
-                              simplify=args.simplify, weld=args.weld, shrink=args.shrink)
+        meshes = match_stereo(*images, ndisp=ndisp, area=args.area, canny=tuple(args.canny), simplify=args.simplify,
+                              weld=args.weld, shrink=args.shrink, check=not args.no_check, move=args.move,
+                              window=args.window, tear=args.tear, link=args.link)
         t_match = time.perf_counter() - t0
-        renderer = make_renderer(scene, meshes)
+        t0 = time.perf_counter()
+        renderer = make_renderer(scene, images, meshes, args.cut)
+        for target in scene["targets"]:
+            draw_view(renderer, scene, target, args.fill)
+        wait()
+        t_draw = time.perf_counter() - t0  # up to the finished views on the GPU
         res = {}
         for target in scene["targets"]:
             name, gt = target["name"], target["image"]
@@ -188,8 +223,8 @@ def main():
                 save_image(im, os.path.join(out, f"{name}{suffix}.png"))
             rows.append((scene["name"], name, res[name]))
         with open(os.path.join(out, "metrics.json"), "w") as f:
-            json.dump(dict(args=vars(args), match_time=t_match, views=res), f, indent=2)
-        print(f"{scene['name']:{NAME_W}s} matched in {t_match * 1e3:.0f} ms  "
+            json.dump(dict(args=vars(args), match_time=t_match, draw_time=t_draw, views=res), f, indent=2)
+        print(f"{scene['name']:{NAME_W}s} matched in {t_match * 1e3:.0f} ms, drawn in {t_draw * 1e3:.0f} ms  "
               + "  ".join(f"{k}: {m['psnr_cov']:.2f} dB" for k, m in res.items()), flush=True)
     if not rows:
         return

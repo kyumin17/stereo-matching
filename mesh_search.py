@@ -22,37 +22,38 @@ import functools
 import os
 
 import numpy as np
-import torch
 
 from utils import load_cpp
 
-THREADS = max((os.cpu_count() or 1) // 2, 1)  # per call; region_stereo.py matches two images at the same time
+THREADS = max(3 * (os.cpu_count() or 1) // 4, 1)  # per call; region_stereo.py matches two images at the same time
 
 
 @functools.cache
 def _lib() -> ctypes.CDLL:
     lib = load_cpp("mesh_search")
-    f32, f64, i32, u32 = (np.ctypeslib.ndpointer(t, flags="C_CONTIGUOUS")
-                          for t in (np.float32, np.float64, np.int32, np.uint32))
+    f32, f64, i32, u8, u32 = (np.ctypeslib.ndpointer(t, flags="C_CONTIGUOUS")
+                              for t in (np.float32, np.float64, np.int32, np.uint8, np.uint32))
     n, x = ctypes.c_int32, ctypes.c_float
-    lib.census.argtypes = [f32, n, n, n, u32]
-    lib.census.restype = None
+    lib.reduce_census.argtypes = [u8, n, n, n, n, u8, u32]
+    lib.reduce_census.restype = None
     lib.median_cost.argtypes = [u32, u32, n, n, n, n]
     lib.median_cost.restype = x
     lib.region_costs.argtypes = [u32, u32, n, n, f64, f32, i32, n, n, n, x, x, x, n, f32]
     lib.region_costs.restype = None
+    lib.connected_costs.argtypes = [u32, u32, n, n, f32, i32, n, i32, n, i32, n, x, x, x, n, f32]
+    lib.connected_costs.restype = None
     lib.belief_propagation.argtypes = [f32, i32, f32, i32, n, n, n, x, x, n, n, f32]
     lib.belief_propagation.restype = None
     return lib
 
 
-def census(img: torch.Tensor) -> np.ndarray:
-    """(H, W) uint32 code of every pixel of img (1, 3, H, W): which of its 24 neighbours (5 x 5) are brighter."""
-    H, W = img.shape[-2:]
-    r, g, b = img[0].numpy()
-    codes = np.empty((H, W), np.uint32)
-    _lib().census(np.ascontiguousarray(0.299 * r + 0.587 * g + 0.114 * b, np.float32), H, W, THREADS, codes)
-    return codes
+def reduce_census(img: np.ndarray, shrink: int) -> tuple[np.ndarray, np.ndarray]:
+    """img (H, W, 3) uint8, reduced to 1 / shrink of its size, and (h, w) uint32 census code of every reduced pixel: which
+    of its 24 neighbours (5 x 5) are brighter."""
+    H, W, _ = img.shape
+    small, codes = np.empty((H // shrink, W // shrink, 3), np.uint8), np.empty((H // shrink, W // shrink), np.uint32)
+    _lib().reduce_census(img, H, W, shrink, THREADS, small, codes)
+    return small, codes
 
 
 def median_cost(left: np.ndarray, right: np.ndarray, num_disp: int) -> float:
@@ -74,6 +75,18 @@ def region_costs(ref: np.ndarray, other: np.ndarray, corners: np.ndarray, area: 
     U = np.empty((R, num_disp), np.float32)
     _lib().region_costs(ref, other, *ref.shape, corners.astype(np.float64), area, region, len(region), R, num_disp,
                         scale, ring, outside, THREADS, U)
+    return U
+
+
+def connected_costs(ref: np.ndarray, other: np.ndarray, src: np.ndarray, origin: np.ndarray, tris: np.ndarray,
+                    triangle_map: np.ndarray, num_disp: int, outside: float, window: float,
+                    ring: float = 0.25) -> np.ndarray:
+    """(V, D) cost of every point of a split mesh, see region_costs. A point compares the square of side ``window``
+    around it, but only the pixels of triangles it is connected to; the others count as ``outside``.
+    src (V, 2), origin (V,), tris (T, 3): from region_stereo.split_mesh; triangle_map (H, W): triangle of each pixel."""
+    U = np.empty((len(src), num_disp), np.float32)
+    _lib().connected_costs(ref, other, *ref.shape, src, origin, len(src), tris, len(tris), triangle_map, num_disp,
+                           window / 2, ring, outside, THREADS, U)
     return U
 
 

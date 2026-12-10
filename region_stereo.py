@@ -42,6 +42,7 @@ import numpy as np
 import torch
 
 from canny_mesh import build_canny_mesh
+from mesh_tracker import MeshTracker
 from mesh_search import connected_costs, median_cost, mesh_bp, reduce_census, region_costs, subpixel
 from utils import load_cpp
 
@@ -263,10 +264,10 @@ class Match(NamedTuple):
 
 def match_image(img: np.ndarray, ref: np.ndarray, other: np.ndarray, ndisp: int, outside: float, area: float,
                 canny: tuple[float, float], simplify: float, move: str, window: float,
-                link: float) -> Match:
+                link: float, tracker: MeshTracker | None = None) -> Match:
     """Regions or points of ``img``, matched to another image: (x, y) <-> other (x - d, y).
-    ref, other: census codes of both."""
-    src, tris, region, lines = build_canny_mesh(img, area, *canny, simplify, group=move == "region")
+    ref, other: census codes of both. tracker: takes the mesh over from the last frame instead of building it anew."""
+    src, tris, region, lines = (tracker or build_canny_mesh)(img, area, *canny, simplify, group=move == "region")
     closest = np.empty(ref.shape, np.int32)
     if move == "point":
         pts = build_points(img, src, tris, lines)
@@ -315,7 +316,8 @@ def _pool() -> ThreadPoolExecutor:
 def match_stereo(left: np.ndarray, right: np.ndarray, ndisp: int, area: float = 300.0,
                  canny: tuple[float, float] = (50.0, 150.0), simplify: float = 1.0, weld: float = 1.0,
                  shrink: int = 3, check: bool = True, move: str = "region",
-                 window: float = 32.0, tear: float = 8.0, link: float = 0.1) -> tuple[Mesh, Mesh]:
+                 window: float = 32.0, tear: float = 8.0, link: float = 0.1,
+                 trackers: tuple[MeshTracker, MeshTracker] | None = None) -> tuple[Mesh, Mesh]:
     """(Left mesh, Right mesh) of two images (H, W, 3) uint8.
 
     The images are matched at 1 / ``shrink`` of their size; the meshes, ndisp, area, weld, window and tear refer to
@@ -328,6 +330,7 @@ def match_stereo(left: np.ndarray, right: np.ndarray, ndisp: int, area: float = 
           gets its own disparity at the vertices, and they are joined where they differ by at most ``weld``. See above.
     window: side of the square that is compared around a vertex, for "point" and "split".
     link: how strongly the sides of an image edge are kept together, for "split" (see search_split).
+    trackers: (Left, Right) for consecutive frames of a video: the meshes follow those of the last call (mesh_tracker.py).
     """
     H, W, _ = left.shape
     (left, code_l), (right, code_r) = _pool().map(reduce_census, (left, right), (shrink, shrink))
@@ -338,8 +341,9 @@ def match_stereo(left: np.ndarray, right: np.ndarray, ndisp: int, area: float = 
     flipped = [np.ascontiguousarray(c[:, ::-1]) for c in codes]
     args = (ndisp, median_cost(*codes, ndisp), area / shrink ** 2, canny, simplify, move,
             window / shrink, link)
-    jobs = [_pool().submit(match_image, left, *codes, *args),
-            _pool().submit(match_image, np.ascontiguousarray(right[:, ::-1]), *flipped[::-1], *args)]
+    track_l, track_r = trackers or (None, None)
+    jobs = [_pool().submit(match_image, left, *codes, *args, track_l),
+            _pool().submit(match_image, np.ascontiguousarray(right[:, ::-1]), *flipped[::-1], *args, track_r)]
     a, b = (j.result() for j in jobs)
     jobs = [_pool().submit(finish_mesh, *pair, weld / shrink, tear / shrink, check) for pair in ((a, b), (b, a))]
     mesh_l, mesh_r = (j.result() for j in jobs)

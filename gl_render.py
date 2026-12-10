@@ -24,6 +24,7 @@ import numpy as np
 import torch
 
 NONE, LEFT, RIGHT, FILL, HOLE = range(5)  # source of a pixel; HOLE: within the field of view, but nothing drawn
+WIRE_LEFT, WIRE_RIGHT = 5, 6  # an edge of a triangle of the Left / Right mesh, see draw_wire
 SLICES = 7
 STEEP = 1.0  # change of the disparity (px per px) from which a triangle counts as stretched between two objects
 
@@ -37,6 +38,7 @@ uniform float bf, doffs;  // baseline * focal length; 1 / z = (d + doffs) / bf
 uniform float tex_shift;  // texture position = src.x + tex_shift * d
 uniform float inv_max;    // largest 1 / z in the target camera
 uniform float slice, slices;
+uniform float bias;       // moved this much closer (the edges of the triangles, see draw_wire)
 in vec2 src;
 in float d;
 noperspective out vec2 v_src, v_tex;
@@ -55,7 +57,7 @@ void main() {
     v_d = d;
     v_tex = vec2(src.x + tex_shift * d, src.y);
     // row 0 of the image is the first row in memory
-    gl_Position = vec4((to + 0.5) / size * 2.0 - 1.0, (slice + 0.998 * depth + 0.001) / slices * 2.0 - 1.0, 1.0);
+    gl_Position = vec4((to + 0.5) / size * 2.0 - 1.0, (slice + 0.998 * depth + 0.001) / slices * 2.0 - 1.0 - bias, 1.0);
 }
 """
 
@@ -69,11 +71,17 @@ uniform vec2 size;
 uniform bool gaps;  // triangles across the tears: they have no area in src
 uniform bool ccw;   // winding of the mesh in src
 uniform int source;
+uniform bool wire;  // the edges of the triangles: only the source changes, see draw_wire
 noperspective in vec2 v_src, v_tex;
 noperspective in float v_behind, v_d;
 out vec4 color;
 
 void main() {
+    if (wire) {
+        if (gl_FrontFacing != ccw || v_behind > 0.0) discard;  // turned over
+        color = vec4(0.0, 0.0, 0.0, float(source) / 255.0);
+        return;
+    }
     // drop triangles that are turned over
     vec2 dx = dFdx(v_src), dy = dFdy(v_src);
     if (gaps ? gl_FrontFacing != ccw : dx.x * dy.y - dx.y * dy.x <= 0.0) discard;
@@ -213,7 +221,7 @@ class MeshRenderer:
         return tex
 
     def _draw(self, which: int, part: str, slice_: int, source: int, K: np.ndarray, centre: np.ndarray,
-              image: int | None = None, cut: bool = False, steep: float = 0.0) -> None:
+              image: int | None = None, cut: bool = False, steep: float = 0.0, wire: bool = False) -> None:
         """Draw a part of mesh ``which`` (0 = Left, 1 = Right), "tris", "gaps" or "sheets", with the colours of
         ``image`` (default: the image the mesh lies on). cut: without the background next to the tears. steep: without
         triangles whose disparity changes faster than this (0 = all)."""
@@ -227,7 +235,8 @@ class MeshRenderer:
         values = dict(size=(self.W, self.H), f=(K0[0, 0], K0[1, 1]), c=(K0[0, 2], K0[1, 2]), f_to=(K[0, 0], K[1, 1]),
                       c_to=(K[0, 2], K[1, 2]), move=tuple(move), bf=bf, doffs=self.doffs, tex_shift=which - image,
                       inv_max=1 / max(z_min, 1.0), slice=slice_, slices=SLICES, gaps=part == "gaps",
-                      ccw=self.ccw[which], source=source, image=0, strips=1, cut=cut, steep=steep)
+                      ccw=self.ccw[which], source=source, image=0, strips=1, cut=cut, steep=steep, wire=wire,
+                      bias=2e-4 if wire else 0.0)
         for name, value in values.items():
             prog[name] = value
         self.images[image].use()
@@ -261,8 +270,25 @@ class MeshRenderer:
         for which in (0, 1):
             self._draw(which, "gaps", 6, HOLE, K, centre)
 
+    def draw_wire(self, K: torch.Tensor, centre: torch.Tensor, main: int) -> None:
+        """After ``draw``: the edges of the triangles of both meshes that can be seen, as source WIRE_LEFT / WIRE_RIGHT
+        (the colours stay). Those of the other mesh only where the main one does not cover the view, as in draw."""
+        K, centre = K.cpu().numpy(), centre.cpu().numpy()
+        ctx = _context()
+        _framebuffer(self.W, self.H).use()
+        ctx.enable_only(moderngl.DEPTH_TEST | moderngl.BLEND)
+        ctx.blend_func = moderngl.ZERO, moderngl.ONE, moderngl.ONE, moderngl.ZERO  # colour kept, source replaced
+        ctx.wireframe = True
+        try:
+            for slice_, which in enumerate((main, 1 - main)):
+                self._draw(which, "tris", slice_, WIRE_LEFT + which, K, centre, wire=True)
+        finally:
+            ctx.wireframe = False
+            ctx.blend_func = moderngl.DEFAULT_BLENDING
+
     def read(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """The view drawn last: (image (1, 3, H, W) in [0, 1], source (H, W) uint8: NONE, LEFT, RIGHT, FILL or HOLE)."""
+        """The view drawn last: (image (1, 3, H, W) in [0, 1], source (H, W) uint8: NONE, LEFT, RIGHT, FILL or HOLE, after
+        draw_wire also WIRE_LEFT and WIRE_RIGHT)."""
         fbo = _framebuffer(self.W, self.H)
         out = np.frombuffer(fbo.read(components=4, alignment=1), np.uint8).reshape(self.H, self.W, 4)
         out = torch.from_numpy(out.copy())

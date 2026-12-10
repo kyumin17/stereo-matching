@@ -1,6 +1,7 @@
 torch>=2.0
 numpy>=1.23
 Pillow>=9.0
-opencv-python>=4.5   # Canny edges
+opencv-python>=4.5   # Canny edges, optical flow
+scipy>=1.6           # KD tree (mesh_tracker)
 triangle>=20230923   # constrained Delaunay
 moderngl>=5.8        # OpenGL rendering

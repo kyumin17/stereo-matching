@@ -40,6 +40,7 @@ import torch
 from gl_render import FILL, LEFT, NONE, RIGHT, MeshRenderer, wait
 from middlebury import list_scenes, load_multiview_scene, multiview_camera
 from neural_passthrough import is_sequence, list_sequences, load_frame
+from mesh_tracker import MeshTracker
 from region_stereo import match_stereo
 from utils import gaussian_blur, save_image, to_bytes
 
@@ -74,18 +75,21 @@ def make_renderer(scene: dict, images: tuple, meshes: tuple, cut: float = 2.0) -
                         scene["calib"]["doffs"] * scene["scale"], cut)
 
 
-def draw_view(renderer: MeshRenderer, scene: dict, target: dict, fill: str = "none") -> None:
+def draw_view(renderer: MeshRenderer, scene: dict, target: dict, fill: str = "none", wire: bool = False) -> None:
     """Draw the view of ``target`` = dict(K (3, 3) at the original resolution, centre (3,) in mm, Left camera frame). The
     cameras are parallel (no rotation), the centre can be anywhere, not only on the baseline.
 
     fill: what to do with the pixels that neither mesh covers: "none" = black; "right" = the gap triangles of the
           main mesh with their texture from Right (from Left where they leave the Right image); "near" = the same,
           but starting with the image whose camera is closer to the target.
+    wire: also draw the edges of the visible triangles (source WIRE_LEFT / WIRE_RIGHT in renderer.read).
     """
     (_, c_l), (_, c_r), (K, c) = scene_cameras(scene, target)
     dist_l, dist_r = (c - c_l).norm(), (c - c_r).norm()
     fill_images = {"none": [], "right": [1, 0], "near": [0, 1] if dist_l < dist_r else [1, 0]}[fill]
     renderer.draw(K, c, int(dist_r < dist_l), fill_images)
+    if wire:  # the edges of the triangles, see MeshRenderer.draw_wire
+        renderer.draw_wire(K, c, int(dist_r < dist_l))
 
 
 def synthesize(renderer: MeshRenderer, scene: dict, target: dict, fill: str = "none"):
@@ -185,13 +189,18 @@ def main():
                         "none = leave them black")
     p.add_argument("--ndisp", type=int, default=None, help="disparity range 0..N-1 at the loaded size (default: calib ndisp)")
     p.add_argument("--max-side", type=int, default=None, help="resize the images")
+    p.add_argument("--track", type=int, nargs="?", default=0, const=30, metavar="EVERY",
+                   help="[NeuralPassthrough] take the mesh of each camera over from the last of --frames instead of "
+                        "building it anew (mesh_tracker.py); build it anew every EVERY frames (default 30). Give the "
+                        "frames in order, e.g. --frames $(seq 0 29)")
     args = p.parse_args()
 
     dirs = args.scene or list_scenes(args.root) + list_sequences(args.root)
     if not dirs:
         sys.exit("no Middlebury 2005 / 2006 scenes or NeuralPassthrough sequences found")
     rows = []
-    for scene in (s for d in dirs for s in load_targets(d, args.views, args.frames, args.max_side)):
+    trackers = {}
+    for d, scene in ((d, s) for d in dirs for s in load_targets(d, args.views, args.frames, args.max_side)):
         if not np.isfinite(scene["calib"]["doffs"]):
             print(f"[skip] {scene['name']}: no dmin.txt, cannot be lifted to 3D")
             continue
@@ -202,7 +211,9 @@ def main():
         ndisp = args.ndisp or int(np.ceil(scene["calib"]["ndisp"] * scene["scale"]))
         meshes = match_stereo(*images, ndisp=ndisp, area=args.area, canny=tuple(args.canny), simplify=args.simplify,
                               weld=args.weld, shrink=args.shrink, check=not args.no_check, move=args.move,
-                              window=args.window, tear=args.tear, link=args.link)
+                              window=args.window, tear=args.tear, link=args.link,
+                              trackers=trackers.setdefault(d, (MeshTracker(args.track), MeshTracker(args.track)))
+                              if args.track and is_sequence(d) else None)
         t_match = time.perf_counter() - t0
         t0 = time.perf_counter()
         renderer = make_renderer(scene, images, meshes, args.cut)
@@ -223,8 +234,12 @@ def main():
                 save_image(im, os.path.join(out, f"{name}{suffix}.png"))
             rows.append((scene["name"], name, res[name]))
         with open(os.path.join(out, "metrics.json"), "w") as f:
-            json.dump(dict(args=vars(args), match_time=t_match, draw_time=t_draw, views=res), f, indent=2)
-        print(f"{scene['name']:{NAME_W}s} matched in {t_match * 1e3:.0f} ms, drawn in {t_draw * 1e3:.0f} ms  "
+            json.dump(dict(args=vars(args), match_time=t_match, draw_time=t_draw, views=res,
+                           track=[t.info for t in trackers.get(d, ())]), f, indent=2)
+        mode = ""
+        if d in trackers:
+            mode = "  " + "/".join(f"{t.info['key']}" if t.info.get("key") else "track" for t in trackers[d])
+        print(f"{scene['name']:{NAME_W}s} matched in {t_match * 1e3:.0f} ms, drawn in {t_draw * 1e3:.0f} ms{mode}  "
               + "  ".join(f"{k}: {m['psnr_cov']:.2f} dB" for k, m in res.items()), flush=True)
     if not rows:
         return

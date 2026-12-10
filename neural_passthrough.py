@@ -49,15 +49,16 @@ def num_frames(seq_dir: str) -> int:
     return len([f for f in os.listdir(os.path.join(seq_dir, "cam000")) if f.endswith(".png")])
 
 
-def load_frame(seq_dir: str, frame: int = 0, max_side: int | None = None) -> dict:
+def load_frame(seq_dir: str, frame: int = 0, max_side: int | None = None, read=load_image) -> dict:
     """One time step of a sequence. Returns dict with
         left, right   (1, 3, H, W) float tensors in [0, 1]
         targets       list of dict(name, image (1, 3, H, W), K (3, 3) unscaled, centre (3,) mm): the two eyes
         calib         like middlebury's (cam0, cam1, doffs = 0, baseline mm, width, height, ndisp = NDISP)
         scale         resized width / original width
         name          e.g. dancestudio_seed000_f0000
+    read: (path, max_side) -> image; another one can return the images in another form.
     """
-    load = lambda d: load_image(os.path.join(seq_dir, d, f"rgb_frame.{frame:04d}.png"), max_side)  # noqa: E731
+    load = lambda d: read(os.path.join(seq_dir, d, f"rgb_frame.{frame:04d}.png"), max_side)  # noqa: E731
     left, right = load("cam000"), load("cam001")
     K = intrinsics()
     parts = os.path.normpath(seq_dir).split(os.sep)

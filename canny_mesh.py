@@ -51,14 +51,35 @@ def build_canny_mesh(img: np.ndarray, area: float = 300.0, low: float = 50.0, hi
     spacing: longest segment along an edge, and distance of the points where there are no edges (px).
     group: False = leave out step 5, every triangle is its own region.
     """
-    H, W, _ = img.shape
-    edges = cv2.Canny(cv2.GaussianBlur(img, (0, 0), BLUR), low, high)
+    V, S = edge_points(canny_edges(img, low, high), simplify, spacing)
+    return triangulate(img, V, S, area, group)[:4]
 
+
+def canny_edges(img: np.ndarray, low: float, high: float) -> np.ndarray:
+    """Step 1: (H, W) uint8, 255 = edge."""
+    return cv2.Canny(cv2.GaussianBlur(img, (0, 0), BLUR), low, high)
+
+
+def edge_points(edges: np.ndarray, simplify: float, spacing: float) -> tuple[np.ndarray, np.ndarray]:
+    """Steps 2 and 3: points (N, 2) float64 and constraint segments (K, 2) int32 of an edge map, see build_canny_mesh.
+    The points of the image edges have integer coordinates."""
+    H, W = edges.shape
     size = int(2 * cv2.countNonZero(edges) + 2 * H * W / spacing ** 2 + 4 * (H + W) / spacing + 64)
     V, S, n_seg = np.empty((size, 2), np.float64), np.empty((size, 2), np.int32), ctypes.c_int32()
     n_pts = _lib().mesh_points(edges, H, W, simplify, spacing, MIN_LEN, spacing, V, S, ctypes.byref(n_seg))
+    return V[:n_pts], S[:n_seg.value]
 
-    out = triangle.triangulate(dict(vertices=V[:n_pts], segments=S[:n_seg.value]), "pn" if group else "p")  # n: with neighbours
+
+def on_border(V: np.ndarray, H: int, W: int) -> np.ndarray:
+    """(N,) bool: points on the image border."""
+    return ((V <= 0) | (V >= (W - 1, H - 1))).any(1)
+
+
+def triangulate(img: np.ndarray, V: np.ndarray, S: np.ndarray, area: float, group: bool) -> tuple[np.ndarray, ...]:
+    """Steps 4 and 5: (src, tris, region, lines) as build_canny_mesh, then all points (N, 2) float64 and all
+    constraint segments (K, 2) int32 as the triangulation left them (it splits segments that cross or touch a point)."""
+    H, W, _ = img.shape
+    out = triangle.triangulate(dict(vertices=V, segments=S), "pn" if group else "p")  # n: with neighbours
     V = np.ascontiguousarray(out["vertices"], np.float64)
     tris, segments = (np.ascontiguousarray(out[k], np.int32) for k in ("triangles", "segments"))
     region = np.arange(len(tris), dtype=np.int32)
@@ -71,6 +92,5 @@ def build_canny_mesh(img: np.ndarray, area: float = 300.0, low: float = 50.0, hi
     keep = np.abs((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])) > 1e-6
     tris = tris[keep]
     region = np.unique(region[keep], return_inverse=True)[1].reshape(-1) if group else region[:len(tris)]
-    border = ((V <= 0) | (V >= (W - 1, H - 1))).any(1)  # it consists of segments, too
-    lines = segments[~border[segments].all(1)]
-    return V.astype(np.float32), tris, region.astype(np.int32), lines
+    lines = segments[~on_border(V, H, W)[segments].all(1)]  # the border consists of segments, too
+    return V.astype(np.float32), tris, region.astype(np.int32), lines, V, segments
